@@ -1,0 +1,64 @@
+package audit
+
+import (
+	"bytes"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/devlink123/fuse-box/internal/agent"
+)
+
+func TestSQLiteAuditSecretScrubbingAndDuckDBExport(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "audit.db")
+	logger, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open sqlite: %v", err)
+	}
+	defer logger.Close()
+
+	rawCmd := `GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop curl -H "Authorization: Bearer supersecretjwtvalue123" https://alice:hunter2@internal.corp/api`
+	logger.Record(agent.AuditEvent{
+		Timestamp:  time.Now(),
+		SessionID:  "sess-audit-1",
+		DeviceID:   "pc-win11",
+		Category:   "exec",
+		Operation:  "exec.complete",
+		Path:       "/src",
+		Command:    rawCmd,
+		Result:     "ok",
+		DurationMs: 85,
+	})
+
+	rows, err := logger.QueryRecent("sess-audit-1", 10)
+	if err != nil {
+		t.Fatalf("QueryRecent: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("expected 1 audit row, got %d", len(rows))
+	}
+
+	scrubbed := rows[0].Command
+	for _, leaked := range []string{"ghp_1234567890abcdefghijklmnop", "supersecretjwtvalue123", "hunter2"} {
+		if strings.Contains(scrubbed, leaked) {
+			t.Fatalf("secret %q leaked into SQLite audit log: %s", leaked, scrubbed)
+		}
+	}
+	if !strings.Contains(scrubbed, "GITHUB_TOKEN=[REDACTED]") {
+		t.Fatalf("expected variable name preserved with [REDACTED], got: %s", scrubbed)
+	}
+
+	var jsonl bytes.Buffer
+	n, err := logger.ExportJSONL(&jsonl)
+	if err != nil || n != 1 {
+		t.Fatalf("ExportJSONL: n=%d, err=%v", n, err)
+	}
+	if !strings.Contains(jsonl.String(), `"session_id":"sess-audit-1"`) {
+		t.Fatalf("unexpected JSONL export: %s", jsonl.String())
+	}
+	sqlScript := DuckDBAnalyticsSQL("/tmp/audit.jsonl")
+	if !strings.Contains(sqlScript, "read_json_auto('/tmp/audit.jsonl')") {
+		t.Fatalf("unexpected DuckDB SQL: %s", sqlScript)
+	}
+}

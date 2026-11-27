@@ -1,0 +1,219 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/devlink123/fuse-box/internal/pathmap"
+	"github.com/devlink123/fuse-box/internal/protocol"
+	"github.com/devlink123/fuse-box/internal/transport"
+)
+
+func TestAgentAtomicWriteOptimisticCheckExecIdempotencyAndPortForward(t *testing.T) {
+	root := t.TempDir()
+	mapper, err := pathmap.NewMapper(pathmap.Config{
+		WorkspacePrefix:  "/workspace",
+		HostRoot:         root,
+		WindowsSemantics: true,
+		CaseSensitive:    false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ag, err := New(Config{
+		ListenAddr:          "127.0.0.1:0",
+		AuthToken:           "tok-abc",
+		Mapper:              mapper,
+		LargeFileGuardBytes: 4096,
+		EnableWatcher:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := ag.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	var (
+		mu       sync.Mutex
+		stdout   bytes.Buffer
+		exitCh   = make(chan protocol.ExecExitNotification, 4)
+		watchCh  = make(chan protocol.WatchEvent, 16)
+		fwdRelay *transport.PortForwarder
+	)
+
+	client := transport.NewClient(transport.ClientConfig{
+		URL:       "ws://" + addr + protocol.TunnelPath,
+		AuthToken: "tok-abc",
+		NotificationHandler: func(env *protocol.Envelope) {
+			if fwdRelay != nil && fwdRelay.HandleNotification(env) {
+				return
+			}
+			switch env.Method {
+			case protocol.MethodExecOutput:
+				var out protocol.ExecOutputNotification
+				if json.Unmarshal(env.Params, &out) == nil && out.Stream == "stdout" {
+					mu.Lock()
+					stdout.Write(out.Data)
+					mu.Unlock()
+				}
+			case protocol.MethodExecExit:
+				var ex protocol.ExecExitNotification
+				if json.Unmarshal(env.Params, &ex) == nil {
+					exitCh <- ex
+				}
+			case protocol.MethodFSWatchEvent:
+				var batch protocol.WatchEventBatch
+				if json.Unmarshal(env.Params, &batch) == nil {
+					for _, ev := range batch.Events {
+						select {
+						case watchCh <- ev:
+						default:
+						}
+					}
+				}
+			}
+		},
+	})
+	if err := client.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	fwdRelay = transport.NewPortForwarder(client, "sess-1")
+	defer fwdRelay.Close()
+
+	var openResp protocol.SessionOpenResponse
+	if err := client.Call(context.Background(), "sess-1", "", protocol.MethodSessionOpen, protocol.SessionOpenRequest{
+		SessionID:      "sess-1",
+		ClientVersion:  "test",
+		WorkspaceMount: "/workspace",
+	}, &openResp); err != nil {
+		t.Fatalf("session.open: %v", err)
+	}
+
+	// 1. Atomic write_all + optimistic mtime conflict check (ESTALE).
+	var writeResp protocol.WriteAllResponse
+	if err := client.Call(context.Background(), "sess-1", "idem-w1", protocol.MethodFSWriteAll, protocol.WriteAllRequest{
+		Path: "/hello.cs",
+		Data: []byte("v1"),
+		Mode: 0644,
+	}, &writeResp); err != nil {
+		t.Fatalf("write_all: %v", err)
+	}
+	origMtime := writeResp.Attr.MtimeNs
+
+	// Simulate external modification on host, then verify expected_mtime_ns triggers ESTALE.
+	time.Sleep(15 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(root, "hello.cs"), []byte("external-edit"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	err = client.Call(context.Background(), "sess-1", "idem-w2", protocol.MethodFSWriteAll, protocol.WriteAllRequest{
+		Path:            "/hello.cs",
+		Data:            []byte("v2"),
+		ExpectedMtimeNs: origMtime,
+	}, &writeResp)
+	if rpcErr := protocol.AsRPCError(err); rpcErr == nil || rpcErr.Errno != protocol.ErrnoSTALE {
+		t.Fatalf("expected ESTALE on concurrent host edit, got %v", err)
+	}
+
+	// 2. Two-step case-only rename (hello.cs -> Hello.cs).
+	var renAttr protocol.FileAttr
+	if err := client.Call(context.Background(), "sess-1", "idem-ren1", protocol.MethodFSRename, protocol.RenameRequest{
+		OldPath: "/hello.cs",
+		NewPath: "/Hello.cs",
+	}, &renAttr); err != nil {
+		t.Fatalf("case-only rename failed: %v", err)
+	}
+	if renAttr.RealName != "Hello.cs" {
+		t.Fatalf("expected RealName Hello.cs, got %q", renAttr.RealName)
+	}
+
+	// 3. Large-file threshold guard (EFBIG > 4096 bytes).
+	bigData := bytes.Repeat([]byte("x"), 8192)
+	if err := os.WriteFile(filepath.Join(root, "big.bin"), bigData, 0644); err != nil {
+		t.Fatal(err)
+	}
+	err = client.Call(context.Background(), "sess-1", "", protocol.MethodFSReadAll, protocol.ReadAllRequest{
+		Path: "/big.bin",
+	}, nil)
+	if rpcErr := protocol.AsRPCError(err); rpcErr == nil || rpcErr.Errno != protocol.ErrnoFBIG {
+		t.Fatalf("expected EFBIG for large unwindowed read, got %v", err)
+	}
+
+	// 4. Push-down exec + idempotent reattach + process-tree termination.
+	var execStart protocol.ExecStartResponse
+	if err := client.Call(context.Background(), "sess-1", "idem-exec-1", protocol.MethodExecStart, protocol.ExecStartRequest{
+		Command: "echo side-effect-once && sleep 5",
+		Cwd:     "/",
+	}, &execStart); err != nil {
+		t.Fatalf("exec.start: %v", err)
+	}
+
+	// Retry with same idempotency key must reattach rather than spawning a second process!
+	var reattach protocol.ExecStartResponse
+	if err := client.Call(context.Background(), "sess-1", "idem-exec-1", protocol.MethodExecStart, protocol.ExecStartRequest{
+		Command: "echo side-effect-once && sleep 5",
+		Cwd:     "/",
+	}, &reattach); err != nil {
+		t.Fatalf("exec.start reattach: %v", err)
+	}
+	if !reattach.Reattached || reattach.ExecID != execStart.ExecID {
+		t.Fatalf("expected idempotent reattach, got %+v", reattach)
+	}
+
+	// Kill process tree via exec.signal.
+	if err := client.Call(context.Background(), "sess-1", "", protocol.MethodExecSignal, protocol.ExecSignalRequest{
+		ExecID: execStart.ExecID,
+		Signal: "SIGKILL",
+		Tree:   true,
+	}, nil); err != nil {
+		t.Fatalf("exec.signal: %v", err)
+	}
+	select {
+	case <-exitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for killed process tree to exit")
+	}
+
+	// 5. Verify fsnotify watch notification arrived.
+	select {
+	case <-watchCh:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected fs.watch_event from host watcher")
+	}
+
+	// 6. Verify TCP port-forward relay over same WebSocket tunnel (e.g. host web dev server).
+	hostWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("dev-server-ok"))
+	}))
+	defer hostWeb.Close()
+	hostPort := hostWeb.Listener.Addr().(*net.TCPAddr).Port
+
+	localFwdAddr, err := fwdRelay.Bind("127.0.0.1:0", "127.0.0.1", hostPort)
+	if err != nil {
+		t.Fatalf("fwd bind: %v", err)
+	}
+	resp, err := http.Get("http://" + localFwdAddr + "/")
+	if err != nil {
+		t.Fatalf("http over port forward failed: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "dev-server-ok" {
+		t.Fatalf("unexpected port-forward response: %q", string(body))
+	}
+}

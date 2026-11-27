@@ -1,0 +1,292 @@
+package sandbox
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+
+	"github.com/devlink123/fuse-box/internal/bashproxy"
+)
+
+// OCIDriver runs Cloud Code inside a hardened Kiri, Docker, or Podman container
+// with FUSE /workspace, synthetic /proc files, proxy-bash shims, and seccomp enforcement.
+type OCIDriver struct {
+	PreferredRuntime string // "auto", "kiri", "docker", "podman"
+}
+
+func NewOCIDriver(preferred string) *OCIDriver {
+	if preferred == "" {
+		preferred = "auto"
+	}
+	return &OCIDriver{PreferredRuntime: preferred}
+}
+
+func (d *OCIDriver) Name() string { return "oci" }
+
+// DetectOCIRuntime locates kiri (and ~/.kiri/run/docker.sock), docker, or podman.
+func DetectOCIRuntime(pref, explicitSocket string) (cliBin string, envExtra []string, err error) {
+	checkRuntime := func(name string) (string, []string, bool) {
+		switch name {
+		case "kiri":
+			if p, lErr := exec.LookPath("kiri"); lErr == nil {
+				var env []string
+				if explicitSocket != "" {
+					env = append(env, "KIRI_SOCKET="+explicitSocket)
+				}
+				return p, env, true
+			}
+			// Kiri also exposes a Docker-Engine-compatible socket at ~/.kiri/run/docker.sock!
+			sock := explicitSocket
+			if sock == "" {
+				sock = os.Getenv("KIRI_SOCKET")
+			}
+			if sock == "" {
+				if home, hErr := os.UserHomeDir(); hErr == nil {
+					sock = filepath.Join(home, ".kiri", "run", "docker.sock")
+				}
+			}
+			if sock != "" {
+				if _, sErr := os.Stat(sock); sErr == nil {
+					if dp, dErr := exec.LookPath("docker"); dErr == nil {
+						return dp, []string{"DOCKER_HOST=unix://" + sock}, true
+					}
+				}
+			}
+		case "docker":
+			if p, lErr := exec.LookPath("docker"); lErr == nil {
+				var env []string
+				if explicitSocket != "" {
+					env = append(env, "DOCKER_HOST=unix://"+explicitSocket)
+				}
+				return p, env, true
+			}
+		case "podman":
+			if p, lErr := exec.LookPath("podman"); lErr == nil {
+				return p, nil, true
+			}
+		}
+		return "", nil, false
+	}
+
+	if pref != "" && pref != "auto" {
+		if bin, env, ok := checkRuntime(pref); ok {
+			return bin, env, nil
+		}
+		return "", nil, fmt.Errorf("requested OCI runtime %q not found", pref)
+	}
+
+	for _, candidate := range []string{"kiri", "docker", "podman"} {
+		if bin, env, ok := checkRuntime(candidate); ok {
+			return bin, env, nil
+		}
+	}
+	return "", nil, fmt.Errorf("no OCI container runtime found (checked kiri, ~/.kiri/run/docker.sock, docker, podman)")
+}
+
+// WriteOCISeccompProfile writes a Docker/Kiri-compatible seccomp profile blocking AF_VSOCK, io_uring_*, mount, ptrace, and kexec.
+func WriteOCISeccompProfile(dstPath string) error {
+	profile := map[string]any{
+		"defaultAction": "SCMP_ACT_ALLOW",
+		"architectures": []string{"SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"},
+		"syscalls": []map[string]any{
+			{
+				"names": []string{
+					"mount", "umount2", "pivot_root", "ptrace", "kexec_load", "kexec_file_load",
+					"reboot", "swapon", "swapoff", "init_module", "finit_module", "delete_module",
+					"io_uring_setup", "io_uring_enter", "io_uring_register",
+				},
+				"action": "SCMP_ACT_ERRNO",
+				"errnoRet": 1,
+			},
+			{
+				// Block socket(AF_VSOCK, ...) to prevent container-to-host vsock escape (Kiri security boundary).
+				"names":  []string{"socket"},
+				"action": "SCMP_ACT_ERRNO",
+				"errnoRet": 97, // EAFNOSUPPORT
+				"args": []map[string]any{
+					{"index": 0, "value": 40, "op": "SCMP_CMP_EQ"},
+				},
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(profile, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dstPath, raw, 0644)
+}
+
+// BuildOCIRunArgs constructs hardened `docker/kiri/podman run -d` arguments for a session container.
+func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir string) []string {
+	image := spec.OCIImage
+	if image == "" {
+		image = "debian:bookworm-slim"
+	}
+	ws := spec.GuestWorkspace
+	if ws == "" {
+		ws = "/workspace"
+	}
+	hn := spec.HostMetrics.Hostname
+	if hn == "" {
+		hn = "fusebox-sandbox"
+	}
+	tz := spec.HostMetrics.Timezone
+	if tz == "" {
+		tz = "UTC"
+	}
+	memMB := spec.Limits.MemoryMB
+	if memMB <= 0 {
+		memMB = 2048
+	}
+	cpus := spec.Limits.CPUs
+	if cpus <= 0 {
+		cpus = 2.0
+	}
+	maxPIDs := spec.Limits.MaxPIDs
+	if maxPIDs <= 0 {
+		maxPIDs = 256
+	}
+
+	args := []string{
+		"run", "-d", "--init",
+		"--name", containerName,
+		"--hostname", hn,
+		"--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges",
+		"--security-opt", "seccomp=" + seccompPath,
+		"--pids-limit", strconv.Itoa(maxPIDs),
+		"--memory", fmt.Sprintf("%dm", memMB),
+		"--cpus", fmt.Sprintf("%.2f", cpus),
+		"--workdir", ws,
+		"-e", "PATH=/opt/fusebox/shims:/usr/local/bin:/usr/bin:/bin",
+		"-e", "TZ=" + tz,
+		"-e", bashproxy.EnvWorkspaceMount + "=" + ws,
+		"-e", bashproxy.EnvRealBash + "=/bin/bash",
+		"-v", fmt.Sprintf("%s:%s:rw", spec.FUSEMountDir, ws),
+		"-v", fmt.Sprintf("%s:/opt/fusebox/shims:ro", stagedShimDir),
+	}
+
+	if spec.ControlSock != "" {
+		sockDir := filepath.Dir(spec.ControlSock)
+		guestSock := "/opt/fusebox/run/" + filepath.Base(spec.ControlSock)
+		args = append(args,
+			"-v", fmt.Sprintf("%s:/opt/fusebox/run:rw", sockDir),
+			"-e", bashproxy.EnvControlSock+"="+guestSock,
+		)
+	}
+
+	if spec.VProcDir != "" {
+		for _, pf := range []string{"cpuinfo", "meminfo", "uptime", "loadavg"} {
+			src := filepath.Join(spec.VProcDir, "proc", pf)
+			if _, err := os.Stat(src); err == nil {
+				args = append(args, "-v", fmt.Sprintf("%s:/proc/%s:ro", src, pf))
+			}
+		}
+	}
+
+	for k, v := range spec.ExtraEnv {
+		args = append(args, "-e", k+"="+v)
+	}
+
+	args = append(args, image, "sleep", "infinity")
+	return args
+}
+
+func (d *OCIDriver) Start(ctx context.Context, spec SessionSpec) (Instance, error) {
+	pref := spec.OCIRuntime
+	if pref == "" {
+		pref = d.PreferredRuntime
+	}
+	cliBin, envExtra, err := DetectOCIRuntime(pref, spec.OCISocket)
+	if err != nil {
+		return nil, err
+	}
+
+	seccompPath := filepath.Join(spec.SessionStateDir, "oci-seccomp.json")
+	if err := WriteOCISeccompProfile(seccompPath); err != nil {
+		return nil, err
+	}
+
+	stagedShims := filepath.Join(spec.SessionStateDir, "oci_shims")
+	if err := os.MkdirAll(stagedShims, 0755); err != nil {
+		return nil, err
+	}
+	if spec.ProxyBashBin != "" {
+		rawBin, err := os.ReadFile(spec.ProxyBashBin)
+		if err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(stagedShims, "proxy-bash"), rawBin, 0755); err != nil {
+			return nil, err
+		}
+		for _, name := range bashproxy.DefaultShimNames {
+			dst := filepath.Join(stagedShims, name)
+			_ = os.Remove(dst)
+			if err := os.Symlink("proxy-bash", dst); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	containerName := "fusebox-" + spec.SessionID
+	runArgs := BuildOCIRunArgs(spec, containerName, seccompPath, stagedShims)
+	cmd := exec.CommandContext(ctx, cliBin, runArgs...)
+	cmd.Env = append(os.Environ(), envExtra...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("%s run failed: %w (%s)", filepath.Base(cliBin), err, string(out))
+	}
+
+	return &ociInstance{
+		id:            spec.SessionID,
+		cliBin:        cliBin,
+		envExtra:      envExtra,
+		containerName: containerName,
+	}, nil
+}
+
+type ociInstance struct {
+	id            string
+	cliBin        string
+	envExtra      []string
+	containerName string
+}
+
+func (i *ociInstance) ID() string         { return i.id }
+func (i *ociInstance) DriverName() string { return "oci" }
+
+func (i *ociInstance) Exec(ctx context.Context, req ExecRequest) (int, error) {
+	args := []string{"exec", "-i"}
+	if req.Cwd != "" {
+		args = append(args, "-w", req.Cwd)
+	}
+	for k, v := range req.Env {
+		args = append(args, "-e", k+"="+v)
+	}
+	args = append(args, i.containerName)
+	args = append(args, req.Command...)
+
+	cmd := exec.CommandContext(ctx, i.cliBin, args...)
+	cmd.Env = append(os.Environ(), i.envExtra...)
+	cmd.Stdin = req.Stdin
+	cmd.Stdout = req.Stdout
+	cmd.Stderr = req.Stderr
+	if err := cmd.Run(); err != nil {
+		if cmd.ProcessState != nil {
+			return cmd.ProcessState.ExitCode(), nil
+		}
+		return 125, err
+	}
+	return 0, nil
+}
+
+func (i *ociInstance) Stop(ctx context.Context) error {
+	cmd := exec.CommandContext(ctx, i.cliBin, "rm", "-f", i.containerName)
+	cmd.Env = append(os.Environ(), i.envExtra...)
+	_, err := cmd.CombinedOutput()
+	return err
+}
