@@ -312,6 +312,15 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 	if !strings.Contains(strings.Join(BuildOCIRunArgs(podmanSpec, "fusebox-p1", seccompPath, "/tmp/shims"), " "), "--userns keep-id") {
 		t.Fatalf("expected podman to default to --userns keep-id")
 	}
+	kiriSpec := spec
+	kiriSpec.OCIRuntime = "kiri"
+	kiriJoined := strings.Join(BuildOCIRunArgs(kiriSpec, "fusebox-k1", seccompPath, "/tmp/shims"), " ")
+	if !strings.Contains(kiriJoined, "--userns host") {
+		t.Fatalf("expected kiri to default to --userns host (private is rejected by kiri 0.2.2): %s", kiriJoined)
+	}
+	if strings.Contains(kiriJoined, "--userns private") {
+		t.Fatalf("kiri must not default to --userns private: %s", kiriJoined)
+	}
 	if !strings.Contains(joined, "HOME=/home/sandbox") || !strings.Contains(joined, homeDir+":/home/sandbox:rw") {
 		t.Fatalf("missing sandbox HOME bind hook: %s", joined)
 	}
