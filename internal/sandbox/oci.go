@@ -165,13 +165,18 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		}
 	}
 
+	user := spec.OCIUser
+	if user == "" {
+		user = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	}
+
 	args := []string{
 		"run", "-d", "--init",
 		"--name", containerName,
 		"--hostname", hn,
 		"--network", netMode,
 		"--userns", usernsMode,
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"--user", user,
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
 		"--cap-drop", "ALL",
@@ -183,7 +188,7 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		"--workdir", ws,
 		"-e", "HOME=/home/sandbox",
 		"-e", "TMPDIR=/tmp",
-		"-e", "PATH=/opt/fusebox/shims:/usr/local/bin:/usr/bin:/bin",
+		"-e", "PATH=/opt/fusebox/shims:/home/sandbox/.local/bin:/usr/local/bin:/usr/bin:/bin",
 		"-e", "TZ=" + tz,
 		"-e", bashproxy.EnvWorkspaceMount + "=" + ws,
 		"-e", bashproxy.EnvRealBash + "=/bin/bash",
@@ -211,6 +216,17 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 			"-v", fmt.Sprintf("%s:/opt/fusebox/run:ro", sockDir),
 			"-e", bashproxy.EnvControlSock+"="+guestSock,
 		)
+	}
+
+	for _, b := range spec.ExtraBinds {
+		if b.Host == "" || b.Guest == "" {
+			continue
+		}
+		mode := "rw"
+		if b.ReadOnly {
+			mode = "ro"
+		}
+		args = append(args, "-v", fmt.Sprintf("%s:%s:%s", b.Host, b.Guest, mode))
 	}
 
 	if spec.VProcDir != "" {
@@ -294,7 +310,10 @@ func (i *ociInstance) ID() string         { return i.id }
 func (i *ociInstance) DriverName() string { return "oci" }
 
 func (i *ociInstance) Exec(ctx context.Context, req ExecRequest) (int, error) {
-	args := []string{"exec", "-i"}
+	args := []string{"exec"}
+	if req.Stdin != nil {
+		args = append(args, "-i")
+	}
 	if req.Cwd != "" {
 		args = append(args, "-w", req.Cwd)
 	}

@@ -14,6 +14,14 @@ type ResourceLimits struct {
 	MaxPIDs  int     `yaml:"max_pids" json:"max_pids"`
 }
 
+// BindMount is a host-to-guest bind for the OCI/Kiri driver (and a documented
+// hook for agent home, PATH, and config dirs).
+type BindMount struct {
+	Host     string
+	Guest    string
+	ReadOnly bool
+}
+
 type SessionSpec struct {
 	SessionID       string
 	SessionStateDir string // Host staging dir holding mount/, vproc/, shims/, home/, tmp/, ctrl.sock
@@ -34,6 +42,14 @@ type SessionSpec struct {
 	OCISocket  string // optional explicit KIRI_SOCKET or DOCKER_HOST unix socket
 	OCINetwork string // default "none" (isolated loopback-only container netns)
 	OCIUserns  string // default "keep-id" on podman, "private" on docker/kiri
+	// OCIUser is passed as `kiri/docker run --user`. Empty uses the current host uid:gid.
+	// Agent CLIs such as Claude Code refuse --dangerously-skip-permissions as root.
+	OCIUser string
+
+	// ExtraBinds is the hook for in-container agent setup: additional host
+	// paths (binaries, config dirs, toolchains) bind-mounted into the guest.
+	// Secrets must be injected by the caller; this field only carries paths.
+	ExtraBinds []BindMount
 
 	// Firecracker specific options.
 	FirecrackerBin           string

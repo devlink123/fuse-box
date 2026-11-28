@@ -262,10 +262,14 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 	rootfsPath := filepath.Join(fcTmp, "rootfs.ext4")
 	_ = os.WriteFile(kernelPath, []byte("fake-kernel"), 0644)
 	_ = os.WriteFile(rootfsPath, []byte("fake-rootfs"), 0644)
-
+	stateDir := t.TempDir()
+	homeDir := filepath.Join(stateDir, "home")
+	if err := os.MkdirAll(homeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
 	spec := SessionSpec{
 		SessionID:       "sess-oci-fc",
-		SessionStateDir: t.TempDir(),
+		SessionStateDir: stateDir,
 		FUSEMountDir:    "/tmp/mnt",
 		VProcDir:        "/tmp/vproc",
 		ControlSock:     "/tmp/run/ctrl.sock",
@@ -273,6 +277,12 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		KernelImagePath: kernelPath,
 		RootfsImagePath: rootfsPath,
 		HostMetrics:     protocol.HostMetrics{Hostname: "kiri-dev", Timezone: "UTC"},
+		OCIUser:         "1000:1000",
+		ExtraBinds: []BindMount{{
+			Host:     "/opt/agent-bin",
+			Guest:    "/home/sandbox/.local/bin",
+			ReadOnly: true,
+		}},
 	}
 	seccompPath := filepath.Join(spec.SessionStateDir, "seccomp.json")
 	if err := WriteOCISeccompProfile(seccompPath); err != nil {
@@ -298,7 +308,23 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 	if !strings.Contains(strings.Join(BuildOCIRunArgs(podmanSpec, "fusebox-p1", seccompPath, "/tmp/shims"), " "), "--userns keep-id") {
 		t.Fatalf("expected podman to default to --userns keep-id")
 	}
-
+	if !strings.Contains(joined, "HOME=/home/sandbox") || !strings.Contains(joined, homeDir+":/home/sandbox:rw") {
+		t.Fatalf("missing sandbox HOME bind hook: %s", joined)
+	}
+	if !strings.Contains(joined, "/home/sandbox/.local/bin") {
+		t.Fatalf("missing agent PATH/bind hook: %s", joined)
+	}
+	if !strings.Contains(joined, "/opt/agent-bin:/home/sandbox/.local/bin:ro") {
+		t.Fatalf("missing ExtraBinds: %s", joined)
+	}
+	if !strings.Contains(joined, "--user 1000:1000") {
+		t.Fatalf("missing OCIUser: %s", joined)
+	}
+	hostNet := spec
+	hostNet.OCINetwork = "host"
+	if !strings.Contains(strings.Join(BuildOCIRunArgs(hostNet, "fusebox-c2", seccompPath, "/tmp/shims"), " "), "--network host") {
+		t.Fatalf("OCINetwork=host was not applied")
+	}
 	seccompBody, err := os.ReadFile(seccompPath)
 	if err != nil {
 		t.Fatalf("read oci seccomp: %v", err)

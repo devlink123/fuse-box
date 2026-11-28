@@ -36,6 +36,8 @@ type OrchestratorConfig struct {
 	OCISocket                string
 	OCINetwork               string
 	OCIUserns                string
+	OCIUser                  string
+	ExtraBinds               []BindMount
 	FirecrackerBin           string
 	JailerBin                string
 	AllowUnjailedFirecracker bool
@@ -142,7 +144,16 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		return nil, fmt.Errorf("connect tunnel: %w", err)
 	}
 
-	mnt, err := fusefs.MountFUSE(mountDir, ctrl, fusefs.MountOptions{})
+	// Kiri/Docker/Podman bind-mount this FUSE directory into a container
+	// that typically runs as uid 0. Without allow_other, Kiri 0.2.2 fails
+	// container create with "File exists (os error 17)". Requires
+	// user_allow_other in /etc/fuse.conf.
+	mountOpts := fusefs.MountOptions{}
+	switch cfg.DriverName {
+	case "oci", "kiri", "docker", "podman":
+		mountOpts.AllowOther = true
+	}
+	mnt, err := fusefs.MountFUSE(mountDir, ctrl, mountOpts)
 	if err != nil {
 		_ = ctrl.Close()
 		cleanupEarly()
@@ -175,6 +186,8 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		OCISocket:                cfg.OCISocket,
 		OCINetwork:               cfg.OCINetwork,
 		OCIUserns:                cfg.OCIUserns,
+		OCIUser:                  cfg.OCIUser,
+		ExtraBinds:               cfg.ExtraBinds,
 		FirecrackerBin:           cfg.FirecrackerBin,
 		JailerBin:                cfg.JailerBin,
 		AllowUnjailedFirecracker: cfg.AllowUnjailedFirecracker,
