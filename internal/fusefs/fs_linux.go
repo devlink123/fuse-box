@@ -78,11 +78,11 @@ func MountFUSE(mountPoint string, ctrl *Controller, opts MountOptions) (*MountHa
 	}
 
 	root := &remoteNode{
-		ctrl:  ctrl,
+		ctrl:   ctrl,
 		inodes: newInodeTable(),
-		vpath: "/",
-		uid:   opts.UID,
-		gid:   opts.GID,
+		vpath:  "/",
+		uid:    opts.UID,
+		gid:    opts.GID,
 	}
 
 	// Keep kernel VFS dentry/attr timeouts near zero so our in-memory LayeredCache has exact, instantaneous invalidation control.
@@ -340,12 +340,12 @@ func (n *remoteNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uin
 		}
 
 		return &remoteReadHandle{
-			ctrl:        n.ctrl,
-			vpath:       vp,
-			handleID:    resp.HandleID,
-			fileSize:    resp.Attr.Size,
-			largeGuard:  largeGuard,
-			prefetched:  resp.Data,
+			ctrl:       n.ctrl,
+			vpath:      vp,
+			handleID:   resp.HandleID,
+			fileSize:   resp.Attr.Size,
+			largeGuard: largeGuard,
+			prefetched: resp.Data,
 		}, fuse.FOPEN_DIRECT_IO, 0
 	}
 

@@ -272,6 +272,8 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		GuestWorkspace:  "/workspace",
 		KernelImagePath: kernelPath,
 		RootfsImagePath: rootfsPath,
+		FirecrackerBin:  "/opt/fc/firecracker",
+		JailerBin:       "/opt/fc/jailer",
 		HostMetrics:     protocol.HostMetrics{Hostname: "kiri-dev", Timezone: "UTC"},
 	}
 	seccompPath := filepath.Join(spec.SessionStateDir, "seccomp.json")
@@ -317,23 +319,23 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		t.Fatalf("expected read-only rootfs + writable scratch drive, got: %+v", fcCfg.Drives)
 	}
 
-	// Verify prepareFirecrackerLaunch wires jailer binary + chroot staging by default.
-	execBin, execArgs, apiSock, vsockPath, scratchCreated, err := prepareFirecrackerLaunch(spec, "/usr/bin/firecracker", "/usr/bin/jailer")
+	// Verify BuildFirecrackerLaunch + prepareFirecrackerJail wire jailer binary and stage chroot files.
+	launch, err := BuildFirecrackerLaunch(spec)
 	if err != nil {
-		t.Fatalf("prepareFirecrackerLaunch with jailer: %v", err)
+		t.Fatalf("BuildFirecrackerLaunch: %v", err)
 	}
-	if scratchCreated != "" {
-		defer os.Remove(scratchCreated)
+	if launch.Bin != spec.JailerBin {
+		t.Fatalf("Firecracker launch discarded jailer: bin=%q args=%v", launch.Bin, launch.Args)
 	}
-	if execBin != "/usr/bin/jailer" {
-		t.Fatalf("expected jailer binary, got %q", execBin)
+	if err := prepareFirecrackerJail(spec, launch); err != nil {
+		t.Fatalf("prepareFirecrackerJail: %v", err)
 	}
-	execJoined := strings.Join(execArgs, " ")
-	if !strings.Contains(execJoined, "--exec-file /usr/bin/firecracker") || !strings.Contains(execJoined, "-- --api-sock /run/firecracker.socket --config-file /firecracker-config.json") {
+	execJoined := strings.Join(launch.Args, " ")
+	if !strings.Contains(execJoined, "--exec-file /opt/fc/firecracker") || !strings.Contains(execJoined, "-- --api-sock /firecracker.sock --config-file /firecracker-config.json") {
 		t.Fatalf("unexpected jailer args: %s", execJoined)
 	}
-	if !strings.HasSuffix(apiSock, "/root/run/firecracker.socket") || !strings.HasSuffix(vsockPath, "/root/fc.vsock") {
-		t.Fatalf("unexpected jailed socket paths: api=%s vsock=%s", apiSock, vsockPath)
+	if !strings.HasSuffix(launch.APISock, "/root/firecracker.sock") || !strings.HasSuffix(launch.VsockUDS, "/root/fc.vsock") {
+		t.Fatalf("unexpected jailed socket paths: api=%s vsock=%s", launch.APISock, launch.VsockUDS)
 	}
 
 	// Verify firecrackerInstance.Exec streams stdin, stdout, stderr, and exit_code over vsock UDS.

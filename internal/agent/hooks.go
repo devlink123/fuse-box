@@ -35,9 +35,9 @@ type AuditRecorder interface {
 
 type allowAllPolicy struct{}
 
-func (allowAllPolicy) CheckRead(context.Context, string, string) error              { return nil }
-func (allowAllPolicy) CheckWrite(context.Context, string, string, int64) error      { return nil }
-func (allowAllPolicy) CheckDelete(context.Context, string, string) error            { return nil }
+func (allowAllPolicy) CheckRead(context.Context, string, string) error         { return nil }
+func (allowAllPolicy) CheckWrite(context.Context, string, string, int64) error { return nil }
+func (allowAllPolicy) CheckDelete(context.Context, string, string) error       { return nil }
 func (allowAllPolicy) CheckExec(_ context.Context, _, cmd string, _ []string, _ string) (string, error) {
 	return cmd, nil
 }
@@ -54,6 +54,6 @@ func (allowAllPolicy) IsPortAllowed(host string, _ int) bool {
 
 type noopAuditor struct{}
 
-func (noopAuditor) Record(AuditEvent)          {}
+func (noopAuditor) Record(AuditEvent)           {}
 func (noopAuditor) ScrubString(s string) string { return s }
 func (noopAuditor) ScrubBytes(b []byte) []byte  { return b }

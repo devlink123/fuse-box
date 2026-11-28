@@ -10,12 +10,12 @@ import (
 )
 
 type Config struct {
-	AttrTTL            time.Duration
-	NegativeTTL        time.Duration
-	DirTTL             time.Duration
-	ContentTTL         time.Duration
-	MaxContentEntries  int
-	SmallFileMaxBytes  int
+	AttrTTL           time.Duration
+	NegativeTTL       time.Duration
+	DirTTL            time.Duration
+	ContentTTL        time.Duration
+	MaxContentEntries int
+	SmallFileMaxBytes int
 }
 
 func DefaultConfig() Config {

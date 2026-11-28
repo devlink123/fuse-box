@@ -55,13 +55,13 @@ type ControlRequest struct {
 
 // ControlStreamFrame is streamed from Controller back to proxy-bash over the Unix socket.
 type ControlStreamFrame struct {
-	Kind      string             `json:"kind"` // snapshot, stdout, stderr, timeout_notice, exit, error, ok
-	Data      []byte             `json:"data,omitempty"`
-	ExitCode  int                `json:"exit_code,omitempty"`
-	VPID      int                `json:"vpid,omitempty"`
-	Message   string             `json:"message,omitempty"`
-	Errno     string             `json:"errno,omitempty"`
-	Snapshot  *SysSnapshotResult `json:"snapshot,omitempty"`
+	Kind     string             `json:"kind"` // snapshot, stdout, stderr, timeout_notice, exit, error, ok
+	Data     []byte             `json:"data,omitempty"`
+	ExitCode int                `json:"exit_code,omitempty"`
+	VPID     int                `json:"vpid,omitempty"`
+	Message  string             `json:"message,omitempty"`
+	Errno    string             `json:"errno,omitempty"`
+	Snapshot *SysSnapshotResult `json:"snapshot,omitempty"`
 }
 
 type SysSnapshotResult struct {
@@ -167,12 +167,12 @@ func (c *Controller) Connect(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) Client() *transport.Client           { return c.client }
-func (c *Controller) Cache() *cache.LayeredCache          { return c.cache }
-func (c *Controller) PIDs() *pidmap.Table                 { return c.pids }
+func (c *Controller) Client() *transport.Client               { return c.client }
+func (c *Controller) Cache() *cache.LayeredCache              { return c.cache }
+func (c *Controller) PIDs() *pidmap.Table                     { return c.pids }
 func (c *Controller) PortForwarder() *transport.PortForwarder { return c.portFwd }
-func (c *Controller) SessionID() string                   { return c.cfg.SessionID }
-func (c *Controller) WorkspaceMount() string              { return c.cfg.WorkspaceMount }
+func (c *Controller) SessionID() string                       { return c.cfg.SessionID }
+func (c *Controller) WorkspaceMount() string                  { return c.cfg.WorkspaceMount }
 
 func (c *Controller) Capabilities() protocol.Capabilities {
 	c.mu.RLock()

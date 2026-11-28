@@ -42,10 +42,11 @@ func main() {
 	ociSocket := flag.String("oci-socket", "", "Optional explicit KIRI_SOCKET or Docker Unix socket")
 	ociNetwork := flag.String("oci-network", "none", "OCI container network mode (default isolated 'none')")
 	ociUserns := flag.String("oci-userns", "", "OCI container userns mode (default 'keep-id' on podman, 'private' on docker/kiri)")
+	fcBin := flag.String("fc-bin", "", "Firecracker VMM binary path")
+	fcJailer := flag.String("fc-jailer", "", "Firecracker jailer binary path")
+	fcAllowUnjailed := flag.Bool("fc-allow-unjailed", false, "Allow running Firecracker without jailer if jailer is absent")
 	fcKernel := flag.String("fc-kernel", "", "Firecracker vmlinux image path")
 	fcRootfs := flag.String("fc-rootfs", "", "Firecracker ext4 rootfs image path")
-	fcJailer := flag.String("fc-jailer", "", "Optional explicit Firecracker jailer binary path")
-	fcAllowUnjailed := flag.Bool("fc-allow-unjailed", false, "Allow running Firecracker without jailer if jailer is absent")
 	simRTT := flag.Duration("simulated-rtt", 0, "Simulated relay RTT latency")
 	var forwards forwardList
 	flag.Var(&forwards, "forward", "Forward TCP port [localPort:]remotePort (repeatable)")
@@ -107,6 +108,7 @@ func main() {
 		OCISocket:                *ociSocket,
 		OCINetwork:               *ociNetwork,
 		OCIUserns:                *ociUserns,
+		FirecrackerBin:           *fcBin,
 		JailerBin:                *fcJailer,
 		AllowUnjailedFirecracker: *fcAllowUnjailed,
 		KernelImagePath:          *fcKernel,

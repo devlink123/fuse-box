@@ -20,26 +20,26 @@ const (
 
 // Standard POSIX errno string identifiers carried over the wire.
 const (
-	ErrnoOK           = ""
-	ErrnoNOENT        = "ENOENT"
-	ErrnoEXIST        = "EEXIST"
-	ErrnoACCES        = "EACCES"
-	ErrnoPERM         = "EPERM"
-	ErrnoBUSY         = "EBUSY"
-	ErrnoAGAIN        = "EAGAIN"
-	ErrnoINVAL        = "EINVAL"
-	ErrnoNAMETOOLONG  = "ENAMETOOLONG"
-	ErrnoISDIR        = "EISDIR"
-	ErrnoNOTDIR       = "ENOTDIR"
-	ErrnoNOTEMPTY     = "ENOTEMPTY"
-	ErrnoFBIG         = "EFBIG"
-	ErrnoSTALE        = "ESTALE"
-	ErrnoNOTCONN      = "ENOTCONN"
-	ErrnoIO           = "EIO"
-	ErrnoNOSPC        = "ENOSPC"
-	ErrnoCANCELED     = "ECANCELED"
-	ErrnoNOTSUP       = "ENOTSUP"
-	ErrnoEXDEV        = "EXDEV"
+	ErrnoOK          = ""
+	ErrnoNOENT       = "ENOENT"
+	ErrnoEXIST       = "EEXIST"
+	ErrnoACCES       = "EACCES"
+	ErrnoPERM        = "EPERM"
+	ErrnoBUSY        = "EBUSY"
+	ErrnoAGAIN       = "EAGAIN"
+	ErrnoINVAL       = "EINVAL"
+	ErrnoNAMETOOLONG = "ENAMETOOLONG"
+	ErrnoISDIR       = "EISDIR"
+	ErrnoNOTDIR      = "ENOTDIR"
+	ErrnoNOTEMPTY    = "ENOTEMPTY"
+	ErrnoFBIG        = "EFBIG"
+	ErrnoSTALE       = "ESTALE"
+	ErrnoNOTCONN     = "ENOTCONN"
+	ErrnoIO          = "EIO"
+	ErrnoNOSPC       = "ENOSPC"
+	ErrnoCANCELED    = "ECANCELED"
+	ErrnoNOTSUP      = "ENOTSUP"
+	ErrnoEXDEV       = "EXDEV"
 )
 
 // Method names for Fuse-Box v1.
@@ -159,23 +159,23 @@ type Capabilities struct {
 }
 
 type HostMetrics struct {
-	Hostname        string `json:"hostname"`
-	Username        string `json:"username"`
-	UID             uint32 `json:"uid"`
-	GID             uint32 `json:"gid"`
-	HomeDir         string `json:"home_dir"`
-	HostOS          string `json:"host_os"`
-	HostArch        string `json:"host_arch"`
-	CPUModel        string `json:"cpu_model"`
-	CPUCores        int    `json:"cpu_cores"`
-	TotalMemBytes   uint64 `json:"total_mem_bytes"`
-	FreeMemBytes    uint64 `json:"free_mem_bytes"`
-	TotalDiskBytes  uint64 `json:"total_disk_bytes"`
-	FreeDiskBytes   uint64 `json:"free_disk_bytes"`
-	UptimeSeconds   uint64 `json:"uptime_seconds"`
-	Timezone        string `json:"timezone"`
-	UTCOffsetSec    int    `json:"utc_offset_sec"`
-	HostTimeUnixNs  int64  `json:"host_time_unix_ns"`
+	Hostname       string `json:"hostname"`
+	Username       string `json:"username"`
+	UID            uint32 `json:"uid"`
+	GID            uint32 `json:"gid"`
+	HomeDir        string `json:"home_dir"`
+	HostOS         string `json:"host_os"`
+	HostArch       string `json:"host_arch"`
+	CPUModel       string `json:"cpu_model"`
+	CPUCores       int    `json:"cpu_cores"`
+	TotalMemBytes  uint64 `json:"total_mem_bytes"`
+	FreeMemBytes   uint64 `json:"free_mem_bytes"`
+	TotalDiskBytes uint64 `json:"total_disk_bytes"`
+	FreeDiskBytes  uint64 `json:"free_disk_bytes"`
+	UptimeSeconds  uint64 `json:"uptime_seconds"`
+	Timezone       string `json:"timezone"`
+	UTCOffsetSec   int    `json:"utc_offset_sec"`
+	HostTimeUnixNs int64  `json:"host_time_unix_ns"`
 }
 
 type SessionOpenResponse struct {

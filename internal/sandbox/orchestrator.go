@@ -74,7 +74,7 @@ func SelectDriver(name, ociRuntime string) (Driver, error) {
 }
 
 // StartManagedSession connects to the Host Agent, mounts FUSE outside the sandbox boundary, syncs portable ~/.claude,
-// sets up TCP port forwards, and starts the selected sandbox driver.
+// starts the selected sandbox driver, and binds TCP port forwards (inside the guest netns when supported).
 func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedSession, error) {
 	if cfg.SessionID == "" {
 		cfg.SessionID = "sess-" + uuid.NewString()[:8]
