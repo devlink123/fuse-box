@@ -40,6 +40,8 @@ func main() {
 	cpus := flag.Float64("cpus", 2.0, "Sandbox CPU limit (OCI / Firecracker)")
 	ociImage := flag.String("oci-image", "debian:bookworm-slim", "Container image when using oci/kiri/docker/podman driver")
 	ociSocket := flag.String("oci-socket", "", "Optional explicit KIRI_SOCKET or Docker Unix socket")
+	fcBin := flag.String("fc-bin", "", "Firecracker VMM binary path")
+	fcJailer := flag.String("fc-jailer", "", "Firecracker jailer binary path")
 	fcKernel := flag.String("fc-kernel", "", "Firecracker vmlinux image path")
 	fcRootfs := flag.String("fc-rootfs", "", "Firecracker ext4 rootfs image path")
 	simRTT := flag.Duration("simulated-rtt", 0, "Simulated relay RTT latency")
@@ -101,6 +103,8 @@ func main() {
 		ForwardPorts:    fwdRules,
 		OCIImage:        *ociImage,
 		OCISocket:       *ociSocket,
+		FirecrackerBin:  *fcBin,
+		JailerBin:       *fcJailer,
 		KernelImagePath: *fcKernel,
 		RootfsImagePath: *fcRootfs,
 		SimulatedRTT:    *simRTT,

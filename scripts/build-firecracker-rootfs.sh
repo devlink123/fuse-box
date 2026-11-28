@@ -11,7 +11,7 @@ BIN_DIR="${1:-./dist}"
 OUT_IMAGE="${2:-./dist/fusebox-rootfs.ext4}"
 SIZE_MB="${SIZE_MB:-512}"
 
-for bin in fusebox-fused proxy-bash; do
+for bin in fusebox-fused proxy-bash fusebox-guest-agent; do
   if [[ ! -x "${BIN_DIR}/${bin}" ]]; then
     echo "error: missing executable ${BIN_DIR}/${bin}; build Linux binaries first" >&2
     exit 1
@@ -31,11 +31,12 @@ truncate -s "${SIZE_MB}M" "${OUT_IMAGE}"
 mkfs.ext4 -F "${OUT_IMAGE}" >/dev/null
 mount -o loop "${OUT_IMAGE}" "${MNT_DIR}"
 
-mkdir -p "${MNT_DIR}"/{bin,sbin,usr/bin,etc,proc,sys,dev,tmp,workspace,opt/fusebox/shims,opt/fusebox/run,home/sandbox}
+mkdir -p "${MNT_DIR}"/{bin,sbin,usr/bin,etc,proc,sys,dev,tmp,workspace,mnt/scratch,opt/fusebox/shims,opt/fusebox/run,home/sandbox}
 chmod 1777 "${MNT_DIR}/tmp"
 
 install -m 0755 "${BIN_DIR}/fusebox-fused" "${MNT_DIR}/usr/bin/fusebox-fused"
 install -m 0755 "${BIN_DIR}/proxy-bash" "${MNT_DIR}/opt/fusebox/shims/proxy-bash"
+install -m 0755 "${BIN_DIR}/fusebox-guest-agent" "${MNT_DIR}/usr/bin/fusebox-guest-agent"
 
 for shim in bash sh git rg dotnet npm pnpm yarn prettier eslint clang-format openocd xsdb uname ps kill df free nproc hostname whoami id date top htop; do
   ln -sf proxy-bash "${MNT_DIR}/opt/fusebox/shims/${shim}"
@@ -48,9 +49,23 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev || true
 
+# Rootfs image is attached read-only. Mount the writable scratch drive
+# (vdb) over tmp/home/workspace/run so guest writes cannot persist on the image.
+if [ -e /dev/vdb ]; then
+  mount -o rw /dev/vdb /mnt/scratch
+  mkdir -p /mnt/scratch/tmp /mnt/scratch/home /mnt/scratch/workspace /mnt/scratch/run
+  chmod 1777 /mnt/scratch/tmp
+  mount --bind /mnt/scratch/tmp /tmp
+  mount --bind /mnt/scratch/home /home
+  mount --bind /mnt/scratch/workspace /workspace
+  mount --bind /mnt/scratch/run /opt/fusebox/run
+fi
+
 export PATH="/opt/fusebox/shims:/usr/local/bin:/usr/bin:/bin"
 export FUSEBOX_WORKSPACE="/workspace"
 export FUSEBOX_CONTROL_SOCK="/opt/fusebox/run/ctrl.sock"
+
+/usr/bin/fusebox-guest-agent &
 
 /usr/bin/fusebox-fused \
   --mount /workspace \

@@ -175,9 +175,30 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		}
 	}
 
+	spec.FirecrackerBin = "/opt/fc/firecracker"
+	spec.JailerBin = "/opt/fc/jailer"
 	fcCfg, jailerArgs := BuildFirecrackerConfig(spec)
 	if fcCfg.Vsock == nil || fcCfg.Vsock.GuestCID != 3 || len(jailerArgs) == 0 {
 		t.Fatalf("unexpected Firecracker config: %+v, jailer=%v", fcCfg, jailerArgs)
+	}
+	var rootRO, scratchRW bool
+	for _, d := range fcCfg.Drives {
+		if d.IsRootDevice && d.IsReadOnly {
+			rootRO = true
+		}
+		if d.DriveID == "scratch" && !d.IsReadOnly {
+			scratchRW = true
+		}
+	}
+	if !rootRO || !scratchRW {
+		t.Fatalf("expected read-only rootfs plus writable scratch: %+v", fcCfg.Drives)
+	}
+	launch, err := BuildFirecrackerLaunch(spec)
+	if err != nil {
+		t.Fatalf("BuildFirecrackerLaunch: %v", err)
+	}
+	if launch.Bin != spec.JailerBin {
+		t.Fatalf("Firecracker launch discarded jailer: bin=%q args=%v", launch.Bin, launch.Args)
 	}
 }
 

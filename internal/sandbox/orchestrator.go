@@ -19,25 +19,26 @@ type PortForwardRule struct {
 }
 
 type OrchestratorConfig struct {
-	DriverName        string // "namespace", "oci", "firecracker"
-	StateRootDir      string
-	SessionID         string
-	ServerURL         string
-	AuthToken         string
-	ProxyBashBin      string
-	ClaudeGlobalSrc   string
-	GuestWorkspace    string
-	EnableSeccomp     bool
-	Limits            ResourceLimits
-	ForwardPorts      []PortForwardRule
-	ExtraEnv          map[string]string
-	OCIRuntime        string
-	OCIImage          string
-	OCISocket         string
-	FirecrackerBin    string
-	KernelImagePath   string
-	RootfsImagePath   string
-	SimulatedRTT      time.Duration
+	DriverName      string // "namespace", "oci", "firecracker"
+	StateRootDir    string
+	SessionID       string
+	ServerURL       string
+	AuthToken       string
+	ProxyBashBin    string
+	ClaudeGlobalSrc string
+	GuestWorkspace  string
+	EnableSeccomp   bool
+	Limits          ResourceLimits
+	ForwardPorts    []PortForwardRule
+	ExtraEnv        map[string]string
+	OCIRuntime      string
+	OCIImage        string
+	OCISocket       string
+	FirecrackerBin  string
+	JailerBin       string
+	KernelImagePath string
+	RootfsImagePath string
+	SimulatedRTT    time.Duration
 }
 
 // ManagedSession encapsulates the FUSE mount, Controller, PortForwarder, and Sandbox Instance for one Cloud Code session.
@@ -174,6 +175,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		OCIImage:        cfg.OCIImage,
 		OCISocket:       cfg.OCISocket,
 		FirecrackerBin:  cfg.FirecrackerBin,
+		JailerBin:       cfg.JailerBin,
 		KernelImagePath: cfg.KernelImagePath,
 		RootfsImagePath: cfg.RootfsImagePath,
 	})
