@@ -158,9 +158,14 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 	}
 	usernsMode := spec.OCIUserns
 	if usernsMode == "" {
-		if spec.OCIRuntime == "podman" {
+		switch spec.OCIRuntime {
+		case "podman":
 			usernsMode = "keep-id"
-		} else {
+		case "kiri":
+			// Kiri 0.2.2's docker-compatible CLI rejects --userns private/keep-id
+			// ("invalid USER mode"). --userns host is accepted and matches omit.
+			usernsMode = "host"
+		default:
 			usernsMode = "private"
 		}
 	}
@@ -254,6 +259,18 @@ func (d *OCIDriver) Start(ctx context.Context, spec SessionSpec) (Instance, erro
 	cliBin, envExtra, err := DetectOCIRuntime(pref, spec.OCISocket)
 	if err != nil {
 		return nil, err
+	}
+	if spec.OCIRuntime == "" || spec.OCIRuntime == "auto" {
+		switch filepath.Base(cliBin) {
+		case "kiri", "podman":
+			spec.OCIRuntime = filepath.Base(cliBin)
+		default:
+			if pref != "" && pref != "auto" {
+				spec.OCIRuntime = pref
+			} else {
+				spec.OCIRuntime = "docker"
+			}
+		}
 	}
 
 	seccompPath := filepath.Join(spec.SessionStateDir, "oci-seccomp.json")
