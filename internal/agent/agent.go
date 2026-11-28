@@ -34,6 +34,8 @@ type Config struct {
 	MaxExecOutputBytes  int
 	EnableWatcher       bool
 	SimulatedRTT        time.Duration
+	// AuditReads gates read/stat/list FS audit rows when false; denials are still audited.
+	AuditReads *bool
 }
 
 type openHandle struct {
@@ -384,10 +386,12 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		return map[string]bool{"closed": true}, nil
 
 	case protocol.MethodSessionPing:
+		start := time.Now()
 		req, err := decodeParams[protocol.PingRequest](env.Params)
 		if err != nil {
 			return nil, err
 		}
+		a.recordAuditDetailed(sess.id, "session", "session.ping", "", "", "", 0, nil, time.Since(start))
 		return protocol.PingResponse{
 			SentAtNs:    req.SentAtNs,
 			HostTimeNs:  time.Now().UnixNano(),
@@ -395,7 +399,11 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		}, nil
 
 	case protocol.MethodSysInfo:
-		return collectHostMetrics(a.cfg.Mapper.HostRoot()), nil
+		start := time.Now()
+		m := collectHostMetrics(a.cfg.Mapper.HostRoot())
+		detail := fmt.Sprintf("os=%s,arch=%s,cpus=%d", m.HostOS, m.HostArch, m.CPUCores)
+		a.recordAuditDetailed(sess.id, "sys", "sys.info", "", "", detail, 0, nil, time.Since(start))
+		return m, nil
 
 	// Filesystem RPCs.
 	case protocol.MethodFSStat:
@@ -460,30 +468,3 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 	}
 }
 
-func (a *Agent) recordAudit(sessionID, category, op, vpath, cmd string, err error, dur time.Duration) {
-	vpath = a.cfg.Mapper.SanitizeHostPaths(vpath)
-	cmd = a.cfg.Mapper.SanitizeHostPaths(cmd)
-	res := "ok"
-	errMsg := ""
-	if err != nil {
-		rpcErr := protocol.AsRPCError(err)
-		if rpcErr.Errno == protocol.ErrnoACCES || rpcErr.Errno == protocol.ErrnoPERM {
-			res = "denied"
-		} else {
-			res = "error"
-		}
-		errMsg = a.cfg.Auditor.ScrubString(a.cfg.Mapper.SanitizeHostPaths(err.Error()))
-	}
-	a.cfg.Auditor.Record(AuditEvent{
-		Timestamp:  time.Now(),
-		SessionID:  sessionID,
-		DeviceID:   a.cfg.DeviceID,
-		Category:   category,
-		Operation:  op,
-		Path:       vpath,
-		Command:    a.cfg.Auditor.ScrubString(cmd),
-		Result:     res,
-		DurationMs: dur.Milliseconds(),
-		Error:      errMsg,
-	})
-}

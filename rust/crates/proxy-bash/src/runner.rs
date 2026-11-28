@@ -8,12 +8,12 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use fusebox_protocol::control::{
     self, ControlRequest, ControlStreamFrame, SysSnapshotResult, MAX_LINE_BYTES,
 };
-use fusebox_protocol::PtyOptions;
+use fusebox_protocol::{AuditReportNotification, PtyOptions};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
@@ -218,17 +218,43 @@ impl Runner {
         self.exec_remote(&full, &argv, &v_cwd, env, true)
     }
 
+    fn send_audit_report(&self, report: &AuditReportNotification) {
+        let mut req = ControlRequest::op(control::OP_AUDIT_REPORT);
+        req.category = report.category.clone();
+        req.operation = report.operation.clone();
+        req.path = report.path.clone();
+        req.command = report.command.clone();
+        req.detail = report.detail.clone();
+        req.bytes = report.bytes;
+        req.duration_ms = report.duration_ms;
+        req.errno = report.errno.clone();
+        let _ = self.request_one(&req);
+    }
+
     fn try_system_command(&self, exe: &str, args: &[String]) -> Option<i32> {
+        let started = Instant::now();
         let snap = self.fetch_snapshot().ok()?;
         let mut kill = |vpid: i64, sig: &str| self.send_kill_vpid(vpid, sig);
-        sysvirt::handle_system_command(
-            exe,
-            args,
-            &snap,
-            &mut kill,
-            &mut FdWriter(1),
-            &mut FdWriter(2),
-        )
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let cmdline = if args.is_empty() {
+            exe.to_string()
+        } else {
+            format!("{exe} {}", args.join(" "))
+        };
+        let rc = sysvirt::handle_system_command(exe, args, &snap, &mut kill, &mut out, &mut err)?;
+        self.send_audit_report(&AuditReportNotification {
+            category: "sys".into(),
+            operation: "sys.virtual_cmd".into(),
+            command: cmdline,
+            detail: format!("exit={rc}"),
+            bytes: (out.len() + err.len()) as i64,
+            duration_ms: started.elapsed().as_millis() as i64,
+            ..Default::default()
+        });
+        let _ = io::stdout().write_all(&out);
+        let _ = io::stderr().write_all(&err);
+        Some(rc)
     }
 
     #[allow(clippy::too_many_arguments)]

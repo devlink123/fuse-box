@@ -41,6 +41,8 @@ pub const NET_OPEN: &str = "net.open";
 pub const NET_DATA: &str = "net.data";
 pub const NET_CLOSE: &str = "net.close";
 
+pub const AUDIT_REPORT: &str = "audit.report";
+
 /// Methods that are safe to transparently retry across a reconnect without an idempotency key.
 pub fn is_read_only(method: &str) -> bool {
     matches!(

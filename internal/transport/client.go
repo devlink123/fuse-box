@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"sync"
@@ -36,6 +37,7 @@ func (s State) String() string {
 type ClientConfig struct {
 	URL                 string
 	AuthToken           string
+	TLSConfig           *tls.Config
 	MaxInFlight         int
 	SimulatedRTT        time.Duration
 	RetryBackoffs       []time.Duration // default: [0s, 1s, 3s] per design doc
@@ -117,6 +119,7 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 	dialer := websocket.Dialer{
 		Subprotocols:     []string{protocol.Subprotocol},
 		HandshakeTimeout: c.cfg.DialTimeout,
+		TLSClientConfig:  c.cfg.TLSConfig,
 	}
 	conn, resp, err := dialer.DialContext(dialCtx, c.cfg.URL, hdr)
 	if err != nil {

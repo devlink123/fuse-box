@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use fusebox_protocol::control::SysSnapshotResult;
 use fusebox_protocol::{
-    method, BatchStatRequest, BatchStatResponse, Capabilities, DirEntry, Envelope, Errno,
-    ExecExitNotification, ExecOutputNotification, FileAttr, HostMetrics, ListDirRequest,
-    ListDirResponse, RpcError, SessionCloseRequest, SessionOpenRequest, SessionOpenResponse,
-    StatRequest, WatchEventBatch, VERSION,
+    method, AuditReportNotification, BatchStatRequest, BatchStatResponse, Capabilities, DirEntry,
+    Envelope, Errno, ExecExitNotification, ExecOutputNotification, FileAttr, HostMetrics,
+    ListDirRequest, ListDirResponse, RpcError, SessionCloseRequest, SessionOpenRequest,
+    SessionOpenResponse, StatRequest, WatchEventBatch, VERSION,
 };
 use fusebox_transport::{Client, ClientConfig, PortForwarder, State};
 use tokio::sync::mpsc;
@@ -248,6 +248,17 @@ impl Controller {
             let m = self.host_metrics();
             let _ = vproc::materialize_overlay(dir, &m, &self.pids);
         }
+    }
+
+    pub(crate) fn vproc_dir(&self) -> Option<&PathBuf> {
+        self.cfg.vproc_dir.as_ref()
+    }
+
+    pub(crate) async fn emit_audit_report(
+        &self,
+        report: &AuditReportNotification,
+    ) -> Result<(), RpcError> {
+        self.client.notify(method::AUDIT_REPORT, Some(report)).await
     }
 
     fn handle_notification(&self, env: Envelope) {

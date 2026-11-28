@@ -115,6 +115,8 @@ func (a *Agent) broadcastWatchBatch(batch protocol.WatchEventBatch) {
 		s.mu.Unlock()
 		if peer != nil {
 			_ = peer.Notify(context.Background(), sid, protocol.MethodFSWatchEvent, batch)
+			a.recordAuditDetailed(sid, "fs", "fs.watch_event", "", "",
+				fmt.Sprintf("events=%d", len(batch.Events)), 0, nil, 0)
 		}
 	}
 }
@@ -219,6 +221,10 @@ func (a *Agent) handleNotification(_ *transport.Peer, env *protocol.Envelope) {
 		if exists {
 			_ = conn.Close()
 		}
+		a.recordAudit(sess.id, "net", "net.close", req.StreamID, "", nil, 0)
+
+	case protocol.MethodAuditReport:
+		a.handleAuditReport(sess, env)
 
 	case protocol.MethodExecResize:
 		req, err := decodeParams[protocol.ExecResizeRequest](env.Params)

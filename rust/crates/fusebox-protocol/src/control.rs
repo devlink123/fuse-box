@@ -23,6 +23,8 @@ pub const OP_KILL_VPID: &str = "kill_vpid";
 pub const OP_BATCH_STAT: &str = "batch_stat";
 pub const OP_EXEC_RUN: &str = "exec_run";
 pub const OP_EXEC_RESIZE: &str = "exec_resize";
+pub const OP_AUDIT_REPORT: &str = "audit_report";
+pub const OP_VPROC_READ: &str = "vproc_read";
 pub const OP_STDIN: &str = "stdin";
 pub const OP_RESIZE: &str = "resize";
 pub const OP_SIGNAL: &str = "signal";
@@ -84,6 +86,20 @@ pub struct ControlRequest {
     pub timeout_ms: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub idempotency_key: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub operation: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub bytes: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub duration_ms: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub errno: String,
 }
 
 impl ControlRequest {

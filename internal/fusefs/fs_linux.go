@@ -308,7 +308,7 @@ func (n *remoteNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uin
 	if accMode == syscall.O_RDONLY {
 		if data, mtimeNs, ok := n.ctrl.Cache().GetContent(vp); ok {
 			n.ctrl.Cache().RecordReadMtime(vp, mtimeNs)
-			return &memReadHandle{data: data}, fuse.FOPEN_DIRECT_IO, 0
+			return &memReadHandle{ctrl: n.ctrl, vpath: vp, data: data}, fuse.FOPEN_DIRECT_IO, 0
 		}
 
 		caps := n.ctrl.Capabilities()
@@ -336,7 +336,7 @@ func (n *remoteNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uin
 
 		if resp.EOF {
 			n.ctrl.Cache().PutContent(vp, resp.Data, resp.Attr.MtimeNs)
-			return &memReadHandle{data: resp.Data}, fuse.FOPEN_DIRECT_IO, 0
+			return &memReadHandle{ctrl: n.ctrl, vpath: vp, data: resp.Data}, fuse.FOPEN_DIRECT_IO, 0
 		}
 
 		return &remoteReadHandle{
@@ -546,7 +546,9 @@ func (n *remoteNode) Statfs(_ context.Context, out *fuse.StatfsOut) syscall.Errn
 // File Handle Implementations.
 
 type memReadHandle struct {
-	data []byte
+	ctrl  *Controller
+	vpath string
+	data  []byte
 }
 
 func (h *memReadHandle) Read(_ context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
@@ -557,7 +559,16 @@ func (h *memReadHandle) Read(_ context.Context, dest []byte, off int64) (fuse.Re
 	if end > len(h.data) {
 		end = len(h.data)
 	}
-	return fuse.ReadResultData(h.data[off:end]), 0
+	chunk := h.data[off:end]
+	if h.ctrl != nil && h.vpath != "" && isVirtualProcVPath(h.vpath) && len(chunk) > 0 {
+		h.ctrl.notifyAuditReport(protocol.AuditReportNotification{
+			Category:  "sys",
+			Operation: "sys.vproc_read",
+			Path:      "/" + strings.TrimPrefix(h.vpath, "/"),
+			Bytes:     int64(len(chunk)),
+		})
+	}
+	return fuse.ReadResultData(chunk), 0
 }
 
 type remoteReadHandle struct {
@@ -619,7 +630,16 @@ func (h *remoteReadHandle) Read(ctx context.Context, dest []byte, off int64) (fu
 	}
 
 	if off == 0 && len(h.prefetched) > 0 && len(dest) <= len(h.prefetched) {
-		return fuse.ReadResultData(h.prefetched[:len(dest)]), 0
+		chunk := h.prefetched[:len(dest)]
+		if isVirtualProcVPath(h.vpath) && len(chunk) > 0 {
+			h.ctrl.notifyAuditReport(protocol.AuditReportNotification{
+				Category:  "sys",
+				Operation: "sys.vproc_read",
+				Path:      h.vpath,
+				Bytes:     int64(len(chunk)),
+			})
+		}
+		return fuse.ReadResultData(chunk), 0
 	}
 
 	var resp protocol.ReadAtResponse
@@ -630,6 +650,14 @@ func (h *remoteReadHandle) Read(ctx context.Context, dest []byte, off int64) (fu
 	}, &resp)
 	if err != nil {
 		return nil, protocol.ToSyscallErrno(err)
+	}
+	if isVirtualProcVPath(h.vpath) && len(resp.Data) > 0 {
+		h.ctrl.notifyAuditReport(protocol.AuditReportNotification{
+			Category:  "sys",
+			Operation: "sys.vproc_read",
+			Path:      h.vpath,
+			Bytes:     int64(len(resp.Data)),
+		})
 	}
 	return fuse.ReadResultData(resp.Data), 0
 }

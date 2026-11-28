@@ -71,21 +71,31 @@ func (a *Agent) buildAttr(normPath string, info os.FileInfo) protocol.FileAttr {
 }
 
 func (a *Agent) handleFSStat(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.StatRequest](env.Params)
 	if err != nil {
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckRead(ctx, sess.id, req.Path); err != nil {
+		a.auditFSRead(sess, "fs.stat", req.Path, "", 0, err, start)
 		return nil, err
 	}
-	return a.statVirtual(req.Path)
+	attr, err := a.statVirtual(req.Path)
+	if err != nil {
+		a.auditFSRead(sess, "fs.stat", req.Path, "", 0, err, start)
+		return nil, err
+	}
+	a.auditFSRead(sess, "fs.stat", req.Path, "", attr.Size, nil, start)
+	return attr, nil
 }
 
 func (a *Agent) handleFSBatchStat(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.BatchStatRequest](env.Params)
 	if err != nil {
 		return nil, err
 	}
+	detail := fmt.Sprintf("paths=%d", len(req.Paths))
 	out := make(map[string]*protocol.FileAttr, len(req.Paths))
 	for _, p := range req.Paths {
 		if err := a.cfg.Policy.CheckRead(ctx, sess.id, p); err != nil {
@@ -104,10 +114,13 @@ func (a *Agent) handleFSBatchStat(ctx context.Context, sess *sessionState, env *
 		attrCopy := attr
 		out[p] = &attrCopy
 	}
-	return protocol.BatchStatResponse{Entries: out}, nil
+	resp := protocol.BatchStatResponse{Entries: out}
+	a.auditFSRead(sess, "fs.batch_stat", "", detail, 0, nil, start)
+	return resp, nil
 }
 
 func (a *Agent) handleFSListDir(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.ListDirRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -117,6 +130,7 @@ func (a *Agent) handleFSListDir(ctx context.Context, sess *sessionState, env *pr
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckRead(ctx, sess.id, norm); err != nil {
+		a.auditFSRead(sess, "fs.list_dir", norm, "", 0, err, start)
 		return nil, err
 	}
 
@@ -151,7 +165,9 @@ func (a *Agent) handleFSListDir(ctx context.Context, sess *sessionState, env *pr
 	}
 
 	if offset >= len(filtered) {
-		return protocol.ListDirResponse{Entries: []protocol.DirEntry{}, NextOffset: len(filtered), HasMore: false}, nil
+		resp := protocol.ListDirResponse{Entries: []protocol.DirEntry{}, NextOffset: len(filtered), HasMore: false}
+		a.auditFSRead(sess, "fs.list_dir", norm, fmt.Sprintf("entries=%d", len(resp.Entries)), 0, nil, start)
+		return resp, nil
 	}
 
 	end := offset + limit
@@ -183,11 +199,13 @@ func (a *Agent) handleFSListDir(ctx context.Context, sess *sessionState, env *pr
 			Attr:      attr,
 		})
 	}
-	return protocol.ListDirResponse{
+	resp := protocol.ListDirResponse{
 		Entries:    out,
 		NextOffset: end,
 		HasMore:    hasMore,
-	}, nil
+	}
+	a.auditFSRead(sess, "fs.list_dir", norm, fmt.Sprintf("entries=%d", len(resp.Entries)), 0, nil, start)
+	return resp, nil
 }
 
 func parseOpenFlags(flagStr string) (int, bool) {
@@ -232,10 +250,12 @@ func parseOpenFlags(flagStr string) (int, bool) {
 }
 
 func (a *Agent) handleFSOpen(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.OpenRequest](env.Params)
 	if err != nil {
 		return nil, err
 	}
+	detailFlags := req.Flags
 	osFlags, writable := parseOpenFlags(req.Flags)
 	// Go's (*os.File).WriteAt fails on O_APPEND files, so strip the flag and
 	// emulate append semantics per-handle in handleFSWriteAt.
@@ -250,7 +270,7 @@ func (a *Agent) handleFSOpen(ctx context.Context, sess *sessionState, env *proto
 	}
 	if writable {
 		if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, 0); err != nil {
-			a.recordAudit(sess.id, "fs", "fs.open_write", norm, "", err, 0)
+			a.auditFSWrite(sess, "fs.open", norm, detailFlags, 0, err, start)
 			return nil, err
 		}
 		forCreate := (osFlags & os.O_CREATE) != 0
@@ -259,6 +279,7 @@ func (a *Agent) handleFSOpen(ctx context.Context, sess *sessionState, env *proto
 		}
 	} else {
 		if err := a.cfg.Policy.CheckRead(ctx, sess.id, norm); err != nil {
+			a.auditFSRead(sess, "fs.open", norm, detailFlags, 0, err, start)
 			return nil, err
 		}
 		if _, err := a.cfg.Mapper.CheckCaseCollision(filepath.Dir(hostPath), filepath.Base(hostPath), false); err != nil {
@@ -272,7 +293,13 @@ func (a *Agent) handleFSOpen(ctx context.Context, sess *sessionState, env *proto
 	}
 	f, err := os.OpenFile(hostPath, osFlags, perm)
 	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
+		err = protocol.ClassifyOSError(err)
+		if writable {
+			a.auditFSWrite(sess, "fs.open", norm, detailFlags, 0, err, start)
+		} else {
+			a.auditFSRead(sess, "fs.open", norm, detailFlags, 0, err, start)
+		}
+		return nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
@@ -296,13 +323,20 @@ func (a *Agent) handleFSOpen(ctx context.Context, sess *sessionState, env *proto
 	}
 	sess.mu.Unlock()
 
-	return protocol.OpenResponse{
+	resp := protocol.OpenResponse{
 		HandleID: hid,
 		Attr:     a.buildAttr(norm, info),
-	}, nil
+	}
+	if writable {
+		a.auditFSWrite(sess, "fs.open", norm, detailFlags, 0, nil, start)
+	} else {
+		a.auditFSRead(sess, "fs.open", norm, detailFlags, 0, nil, start)
+	}
+	return resp, nil
 }
 
 func (a *Agent) handleFSOpenRead(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.OpenReadRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -312,6 +346,7 @@ func (a *Agent) handleFSOpenRead(ctx context.Context, sess *sessionState, env *p
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckRead(ctx, sess.id, norm); err != nil {
+		a.auditFSRead(sess, "fs.open_read", norm, "", 0, err, start)
 		return nil, err
 	}
 	if norm != "/" {
@@ -322,16 +357,22 @@ func (a *Agent) handleFSOpenRead(ctx context.Context, sess *sessionState, env *p
 
 	f, err := os.Open(hostPath)
 	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
+		err = protocol.ClassifyOSError(err)
+		a.auditFSRead(sess, "fs.open_read", norm, "", 0, err, start)
+		return nil, err
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, protocol.ClassifyOSError(err)
+		err = protocol.ClassifyOSError(err)
+		a.auditFSRead(sess, "fs.open_read", norm, "", 0, err, start)
+		return nil, err
 	}
 	if info.IsDir() {
 		_ = f.Close()
-		return nil, protocol.NewErrnoError(protocol.ErrnoISDIR, "cannot read directory")
+		err = protocol.NewErrnoError(protocol.ErrnoISDIR, "cannot read directory")
+		a.auditFSRead(sess, "fs.open_read", norm, "", 0, err, start)
+		return nil, err
 	}
 
 	maxBytes := req.MaxBytes
@@ -345,7 +386,9 @@ func (a *Agent) handleFSOpenRead(ctx context.Context, sess *sessionState, env *p
 		eof = int64(n) >= info.Size()
 	} else if rErr != nil {
 		_ = f.Close()
-		return nil, protocol.ClassifyOSError(rErr)
+		err = protocol.ClassifyOSError(rErr)
+		a.auditFSRead(sess, "fs.open_read", norm, "", 0, err, start)
+		return nil, err
 	} else if int64(n) >= info.Size() {
 		eof = true
 	}
@@ -366,15 +409,18 @@ func (a *Agent) handleFSOpenRead(ctx context.Context, sess *sessionState, env *p
 		sess.mu.Unlock()
 	}
 
-	return protocol.OpenReadResponse{
+	resp := protocol.OpenReadResponse{
 		HandleID: hid,
 		Attr:     a.buildAttr(norm, info),
 		Data:     buf[:n],
 		EOF:      eof,
-	}, nil
+	}
+	a.auditFSRead(sess, "fs.open_read", norm, fmt.Sprintf("eof=%v", eof), int64(len(resp.Data)), nil, start)
+	return resp, nil
 }
 
 func (a *Agent) handleFSReadAll(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.ReadAllRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -384,6 +430,7 @@ func (a *Agent) handleFSReadAll(ctx context.Context, sess *sessionState, env *pr
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckRead(ctx, sess.id, norm); err != nil {
+		a.auditFSRead(sess, "fs.read_all", norm, "", 0, err, start)
 		return nil, err
 	}
 	if norm != "/" {
@@ -394,33 +441,44 @@ func (a *Agent) handleFSReadAll(ctx context.Context, sess *sessionState, env *pr
 
 	info, err := os.Stat(hostPath)
 	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
+		err = protocol.ClassifyOSError(err)
+		a.auditFSRead(sess, "fs.read_all", norm, "", 0, err, start)
+		return nil, err
 	}
 	if info.IsDir() {
-		return nil, protocol.NewErrnoError(protocol.ErrnoISDIR, "is a directory")
+		err = protocol.NewErrnoError(protocol.ErrnoISDIR, "is a directory")
+		a.auditFSRead(sess, "fs.read_all", norm, "", 0, err, start)
+		return nil, err
 	}
 	limit := int64(req.MaxBytes)
 	if limit <= 0 || limit > a.cfg.LargeFileGuardBytes {
 		limit = a.cfg.LargeFileGuardBytes
 	}
 	if info.Size() > limit {
-		return nil, protocol.NewErrnoError(
+		err = protocol.NewErrnoError(
 			protocol.ErrnoFBIG,
 			fmt.Sprintf("file %s (%d bytes) exceeds unwindowed read limit (%d bytes); use offset window or push-down script", norm, info.Size(), limit),
 		)
+		a.auditFSRead(sess, "fs.read_all", norm, "", 0, err, start)
+		return nil, err
 	}
 
 	data, err := os.ReadFile(hostPath)
 	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
+		err = protocol.ClassifyOSError(err)
+		a.auditFSRead(sess, "fs.read_all", norm, "", 0, err, start)
+		return nil, err
 	}
-	return protocol.ReadAllResponse{
+	resp := protocol.ReadAllResponse{
 		Attr: a.buildAttr(norm, info),
 		Data: data,
-	}, nil
+	}
+	a.auditFSRead(sess, "fs.read_all", norm, "", int64(len(resp.Data)), nil, start)
+	return resp, nil
 }
 
 func (a *Agent) handleFSReadAt(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.ReadAtRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -429,7 +487,9 @@ func (a *Agent) handleFSReadAt(_ context.Context, sess *sessionState, env *proto
 	h, ok := sess.handles[req.HandleID]
 	sess.mu.Unlock()
 	if !ok {
-		return nil, protocol.NewErrnoError(protocol.ErrnoNOENT, "invalid file handle")
+		err = protocol.NewErrnoError(protocol.ErrnoNOENT, "invalid file handle")
+		a.auditFSRead(sess, "fs.read_at", "", fmt.Sprintf("off=%d", req.Offset), 0, err, start)
+		return nil, err
 	}
 
 	length := req.Length
@@ -445,12 +505,16 @@ func (a *Agent) handleFSReadAt(_ context.Context, sess *sessionState, env *proto
 	if rErr == io.EOF {
 		eof = true
 	} else if rErr != nil {
-		return nil, protocol.ClassifyOSError(rErr)
+		err = protocol.ClassifyOSError(rErr)
+		a.auditFSRead(sess, "fs.read_at", h.vpath, fmt.Sprintf("off=%d", req.Offset), 0, err, start)
+		return nil, err
 	}
-	return protocol.ReadAtResponse{
+	resp := protocol.ReadAtResponse{
 		Data: buf[:n],
 		EOF:  eof,
-	}, nil
+	}
+	a.auditFSRead(sess, "fs.read_at", h.vpath, fmt.Sprintf("off=%d", req.Offset), int64(len(resp.Data)), nil, start)
+	return resp, nil
 }
 
 // handleFSWriteAll performs optimistic mtime verification + staging temp file + fsync + atomic rename.
@@ -471,7 +535,7 @@ func (a *Agent) handleFSWriteAll(ctx context.Context, sess *sessionState, env *p
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, int64(len(req.Data))); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), err, start)
 		return nil, err
 	}
 
@@ -494,7 +558,7 @@ func (a *Agent) handleFSWriteAll(ctx context.Context, sess *sessionState, env *p
 				protocol.ErrnoSTALE,
 				fmt.Sprintf("file %s modified on host since last read (expected mtime %d, got %d); re-read before editing", norm, req.ExpectedMtimeNs, existingInfo.ModTime().UnixNano()),
 			)
-			a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", staleErr, time.Since(start))
+			a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), staleErr, start)
 			return nil, staleErr
 		}
 	}
@@ -511,7 +575,7 @@ func (a *Agent) handleFSWriteAll(ctx context.Context, sess *sessionState, env *p
 	tmpName := filepath.Join(parentDir, ".fusebox.tmp."+uuid.NewString())
 	tmpFile, err := os.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
-		a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 
@@ -524,21 +588,21 @@ func (a *Agent) handleFSWriteAll(ctx context.Context, sess *sessionState, env *p
 
 	if _, err := tmpFile.Write(req.Data); err != nil {
 		_ = tmpFile.Close()
-		a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
-		a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 	if err := tmpFile.Close(); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 
 	if err := os.Rename(tmpName, hostPath); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 	cleanupTmp = false
@@ -549,7 +613,7 @@ func (a *Agent) handleFSWriteAll(ctx context.Context, sess *sessionState, env *p
 	}
 	resp := protocol.WriteAllResponse{Attr: a.buildAttr(norm, info)}
 	a.storeIdem(sess, env.IdempotencyKey, resp)
-	a.recordAudit(sess.id, "fs", "fs.write_all", norm, "", nil, time.Since(start))
+	a.auditFSWrite(sess, "fs.write_all", norm, "", int64(len(req.Data)), nil, start)
 	return resp, nil
 }
 
@@ -567,7 +631,7 @@ func (a *Agent) handleFSCreate(ctx context.Context, sess *sessionState, env *pro
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, 0); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.create", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.create", norm, fmt.Sprintf("excl=%v", req.Excl), 0, err, start)
 		return nil, err
 	}
 	if _, err := a.cfg.Mapper.CheckCaseCollision(filepath.Dir(hostPath), filepath.Base(hostPath), true); err != nil {
@@ -584,7 +648,7 @@ func (a *Agent) handleFSCreate(ctx context.Context, sess *sessionState, env *pro
 	}
 	f, err := os.OpenFile(hostPath, flags, perm)
 	if err != nil {
-		a.recordAudit(sess.id, "fs", "fs.create", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.create", norm, fmt.Sprintf("excl=%v", req.Excl), 0, err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 	info, err := f.Stat()
@@ -603,7 +667,7 @@ func (a *Agent) handleFSCreate(ctx context.Context, sess *sessionState, env *pro
 		writable: true,
 	}
 	sess.mu.Unlock()
-	a.recordAudit(sess.id, "fs", "fs.create", norm, "", nil, time.Since(start))
+	a.auditFSWrite(sess, "fs.create", norm, fmt.Sprintf("excl=%v", req.Excl), 0, nil, start)
 
 	return protocol.CreateResponse{
 		HandleID: hid,
@@ -612,6 +676,7 @@ func (a *Agent) handleFSCreate(ctx context.Context, sess *sessionState, env *pro
 }
 
 func (a *Agent) handleFSWriteAt(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.WriteAtRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -643,9 +708,13 @@ func (a *Agent) handleFSWriteAt(_ context.Context, sess *sessionState, env *prot
 		n, wErr = h.file.WriteAt(req.Data, req.Offset)
 	}
 	if wErr != nil {
-		return nil, protocol.ClassifyOSError(wErr)
+		err = protocol.ClassifyOSError(wErr)
+		a.auditFSWrite(sess, "fs.write_at", h.vpath, fmt.Sprintf("off=%d,append=%v", req.Offset, h.appendMode), int64(n), err, start)
+		return nil, err
 	}
-	return protocol.WriteAtResponse{Written: n}, nil
+	resp := protocol.WriteAtResponse{Written: n}
+	a.auditFSWrite(sess, "fs.write_at", h.vpath, fmt.Sprintf("off=%d,append=%v", req.Offset, h.appendMode), int64(n), nil, start)
+	return resp, nil
 }
 
 func (a *Agent) handleFSFlush(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
@@ -663,12 +732,13 @@ func (a *Agent) handleFSFlush(_ context.Context, sess *sessionState, env *protoc
 		if err := h.file.Sync(); err != nil {
 			return nil, protocol.ClassifyOSError(err)
 		}
-		a.recordAudit(sess.id, "fs", "fs.flush", h.vpath, "", nil, 0)
+		a.auditFSWrite(sess, "fs.flush", h.vpath, "", 0, nil, time.Now())
 	}
 	return map[string]bool{"flushed": true}, nil
 }
 
 func (a *Agent) handleFSClose(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.HandleRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -679,11 +749,16 @@ func (a *Agent) handleFSClose(_ context.Context, sess *sessionState, env *protoc
 		delete(sess.handles, req.HandleID)
 	}
 	sess.mu.Unlock()
+	vpath := ""
 	if ok {
+		vpath = h.vpath
 		if err := h.file.Close(); err != nil {
-			return nil, protocol.ClassifyOSError(err)
+			err = protocol.ClassifyOSError(err)
+			a.auditFSWrite(sess, "fs.close", vpath, "", 0, err, start)
+			return nil, err
 		}
 	}
+	a.auditFSWrite(sess, "fs.close", vpath, "", 0, nil, start)
 	return map[string]bool{"closed": true}, nil
 }
 
@@ -701,7 +776,7 @@ func (a *Agent) handleFSTruncate(ctx context.Context, sess *sessionState, env *p
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, req.Size); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.truncate", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.truncate", norm, "", req.Size, err, start)
 		return nil, err
 	}
 	if req.ExpectedMtimeNs > 0 {
@@ -710,18 +785,19 @@ func (a *Agent) handleFSTruncate(ctx context.Context, sess *sessionState, env *p
 		}
 	}
 	if err := os.Truncate(hostPath, req.Size); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.truncate", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.truncate", norm, "", req.Size, err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 	info, err := os.Stat(hostPath)
 	if err != nil {
 		return nil, protocol.ClassifyOSError(err)
 	}
-	a.recordAudit(sess.id, "fs", "fs.truncate", norm, "", nil, time.Since(start))
+	a.auditFSWrite(sess, "fs.truncate", norm, "", req.Size, nil, start)
 	return a.buildAttr(norm, info), nil
 }
 
 func (a *Agent) handleFSSetMtime(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.SetMtimeRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -734,16 +810,20 @@ func (a *Agent) handleFSSetMtime(ctx context.Context, sess *sessionState, env *p
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, 0); err != nil {
+		a.auditFSWrite(sess, "fs.set_mtime", norm, "", 0, err, start)
 		return nil, err
 	}
 	ts := time.Unix(0, req.MtimeNs)
 	if err := os.Chtimes(hostPath, ts, ts); err != nil {
-		return nil, protocol.ClassifyOSError(err)
+		err = protocol.ClassifyOSError(err)
+		a.auditFSWrite(sess, "fs.set_mtime", norm, "", 0, err, start)
+		return nil, err
 	}
 	info, err := os.Stat(hostPath)
 	if err != nil {
 		return nil, protocol.ClassifyOSError(err)
 	}
+	a.auditFSWrite(sess, "fs.set_mtime", norm, "", 0, nil, start)
 	return a.buildAttr(norm, info), nil
 }
 
@@ -767,7 +847,7 @@ func (a *Agent) handleFSUnlink(ctx context.Context, sess *sessionState, env *pro
 		return nil, protocol.NewErrnoError(protocol.ErrnoPERM, "cannot unlink workspace root")
 	}
 	if err := a.cfg.Policy.CheckDelete(ctx, sess.id, norm); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.unlink", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.unlink", norm, "", 0, err, start)
 		return nil, err
 	}
 	info, err := os.Lstat(hostPath)
@@ -778,12 +858,12 @@ func (a *Agent) handleFSUnlink(ctx context.Context, sess *sessionState, env *pro
 		return nil, protocol.NewErrnoError(protocol.ErrnoISDIR, "use rmdir for directories")
 	}
 	if err := os.Remove(hostPath); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.unlink", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.unlink", norm, "", 0, err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 	resp := map[string]bool{"unlinked": true}
 	a.storeIdem(sess, env.IdempotencyKey, resp)
-	a.recordAudit(sess.id, "fs", "fs.unlink", norm, "", nil, time.Since(start))
+	a.auditFSWrite(sess, "fs.unlink", norm, "", 0, nil, start)
 	return resp, nil
 }
 
@@ -804,7 +884,7 @@ func (a *Agent) handleFSMkdir(ctx context.Context, sess *sessionState, env *prot
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, 0); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.mkdir", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.mkdir", norm, "", 0, err, start)
 		return nil, err
 	}
 	if _, err := a.cfg.Mapper.CheckCaseCollision(filepath.Dir(hostPath), filepath.Base(hostPath), true); err != nil {
@@ -815,7 +895,7 @@ func (a *Agent) handleFSMkdir(ctx context.Context, sess *sessionState, env *prot
 		perm = 0755
 	}
 	if err := os.Mkdir(hostPath, perm); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.mkdir", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.mkdir", norm, "", 0, err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
 	if a.watcher != nil {
@@ -827,7 +907,7 @@ func (a *Agent) handleFSMkdir(ctx context.Context, sess *sessionState, env *prot
 	}
 	attr := a.buildAttr(norm, info)
 	a.storeIdem(sess, env.IdempotencyKey, attr)
-	a.recordAudit(sess.id, "fs", "fs.mkdir", norm, "", nil, time.Since(start))
+	a.auditFSWrite(sess, "fs.mkdir", norm, "", 0, nil, start)
 	return attr, nil
 }
 
@@ -848,7 +928,7 @@ func (a *Agent) handleFSRmdir(ctx context.Context, sess *sessionState, env *prot
 		return nil, protocol.NewErrnoError(protocol.ErrnoPERM, "cannot rmdir workspace root")
 	}
 	if err := a.cfg.Policy.CheckDelete(ctx, sess.id, norm); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.rmdir", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.rmdir", norm, "", 0, err, start)
 		return nil, err
 	}
 	entries, rErr := os.ReadDir(hostPath)
@@ -859,10 +939,10 @@ func (a *Agent) handleFSRmdir(ctx context.Context, sess *sessionState, env *prot
 		return nil, protocol.NewErrnoError(protocol.ErrnoNOTEMPTY, "directory not empty")
 	}
 	if err := os.Remove(hostPath); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.rmdir", norm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.rmdir", norm, "", 0, err, start)
 		return nil, protocol.ClassifyOSError(err)
 	}
-	a.recordAudit(sess.id, "fs", "fs.rmdir", norm, "", nil, time.Since(start))
+	a.auditFSWrite(sess, "fs.rmdir", norm, "", 0, nil, start)
 	return map[string]bool{"removed": true}, nil
 }
 
@@ -890,11 +970,11 @@ func (a *Agent) handleFSRename(ctx context.Context, sess *sessionState, env *pro
 		return nil, protocol.NewErrnoError(protocol.ErrnoPERM, "cannot rename workspace root")
 	}
 	if err := a.cfg.Policy.CheckDelete(ctx, sess.id, oldNorm); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.rename", oldNorm+" -> "+newNorm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.rename", oldNorm+" -> "+newNorm, "", 0, err, start)
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, newNorm, 0); err != nil {
-		a.recordAudit(sess.id, "fs", "fs.rename", oldNorm+" -> "+newNorm, "", err, time.Since(start))
+		a.auditFSWrite(sess, "fs.rename", oldNorm+" -> "+newNorm, "", 0, err, start)
 		return nil, err
 	}
 
@@ -903,13 +983,13 @@ func (a *Agent) handleFSRename(ctx context.Context, sess *sessionState, env *pro
 	if isCaseOnlyRename {
 		hop := filepath.Join(filepath.Dir(oldHost), ".fusebox.caserename."+uuid.NewString())
 		if err := os.Rename(oldHost, hop); err != nil {
-			a.recordAudit(sess.id, "fs", "fs.rename", oldNorm+" -> "+newNorm, "", err, time.Since(start))
+			a.auditFSWrite(sess, "fs.rename", oldNorm+" -> "+newNorm, "", 0, err, start)
 			return nil, protocol.ClassifyOSError(err)
 		}
 		if err := os.Rename(hop, newHost); err != nil {
 			// Rollback best-effort.
 			_ = os.Rename(hop, oldHost)
-			a.recordAudit(sess.id, "fs", "fs.rename", oldNorm+" -> "+newNorm, "", err, time.Since(start))
+			a.auditFSWrite(sess, "fs.rename", oldNorm+" -> "+newNorm, "", 0, err, start)
 			return nil, protocol.ClassifyOSError(err)
 		}
 	} else {
@@ -921,7 +1001,7 @@ func (a *Agent) handleFSRename(ctx context.Context, sess *sessionState, env *pro
 			}
 		}
 		if err := os.Rename(oldHost, newHost); err != nil {
-			a.recordAudit(sess.id, "fs", "fs.rename", oldNorm+" -> "+newNorm, "", err, time.Since(start))
+			a.auditFSWrite(sess, "fs.rename", oldNorm+" -> "+newNorm, "", 0, err, start)
 			return nil, protocol.ClassifyOSError(err)
 		}
 	}
@@ -932,11 +1012,12 @@ func (a *Agent) handleFSRename(ctx context.Context, sess *sessionState, env *pro
 	}
 	attr := a.buildAttr(newNorm, info)
 	a.storeIdem(sess, env.IdempotencyKey, attr)
-	a.recordAudit(sess.id, "fs", "fs.rename", oldNorm+" -> "+newNorm, "", nil, time.Since(start))
+	a.auditFSWrite(sess, "fs.rename", oldNorm+" -> "+newNorm, "", 0, nil, start)
 	return attr, nil
 }
 
 func (a *Agent) handleFSReadLink(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.PathRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -946,19 +1027,26 @@ func (a *Agent) handleFSReadLink(ctx context.Context, sess *sessionState, env *p
 		return nil, err
 	}
 	if err := a.cfg.Policy.CheckRead(ctx, sess.id, norm); err != nil {
+		a.auditFSRead(sess, "fs.read_link", norm, "", 0, err, start)
 		return nil, err
 	}
 	rawTarget, err := os.Readlink(hostPath)
 	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
+		err = protocol.ClassifyOSError(err)
+		a.auditFSRead(sess, "fs.read_link", norm, "", 0, err, start)
+		return nil, err
 	}
 	// If rawTarget is a host-absolute path within HostRoot, translate it to guest path; otherwise validate relative target.
 	if v, ok := a.cfg.Mapper.FromHost(rawTarget); ok {
-		return protocol.ReadLinkResponse{Target: a.cfg.Mapper.VirtualToGuest(v)}, nil
+		target := a.cfg.Mapper.VirtualToGuest(v)
+		a.auditFSRead(sess, "fs.read_link", norm, target, 0, nil, start)
+		return protocol.ReadLinkResponse{Target: target}, nil
 	}
 	safeTarget, err := a.cfg.Mapper.ValidateSymlinkTarget(norm, rawTarget)
 	if err != nil {
+		a.auditFSRead(sess, "fs.read_link", norm, "", 0, err, start)
 		return nil, err
 	}
+	a.auditFSRead(sess, "fs.read_link", norm, safeTarget, 0, nil, start)
 	return protocol.ReadLinkResponse{Target: safeTarget}, nil
 }

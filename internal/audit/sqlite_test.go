@@ -3,6 +3,7 @@ package audit
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -228,5 +229,122 @@ func TestScrubSecretsBase64SlashValues(t *testing.T) {
 		if got := ScrubSecrets(keep); got != keep {
 			t.Errorf("ScrubSecrets(%q) altered non-secret input: %q", keep, got)
 		}
+	}
+}
+
+func TestAuditSchemaMigrationAndNewColumns(t *testing.T) {
+	legacyDDL := `
+CREATE TABLE audit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts_unix_ms INTEGER NOT NULL,
+    ts_iso TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    path TEXT NOT NULL DEFAULT '',
+    command TEXT NOT NULL DEFAULT '',
+    result TEXT NOT NULL,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT ''
+);`
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(legacyDDL); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	logger, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	logger.Record(agent.AuditEvent{
+		Timestamp: time.Now(), SessionID: "m1", DeviceID: "dev",
+		Category: "fs", Operation: "fs.stat", Path: "/a", Result: "ok",
+		Bytes: 42, Errno: "", Detail: "probe",
+	})
+	rows, err := logger.QueryRecent("m1", 5)
+	if err != nil || len(rows) != 1 || rows[0].Bytes != 42 || rows[0].Detail != "probe" {
+		t.Fatalf("migrated columns: %+v err=%v", rows, err)
+	}
+
+	sum, err := logger.Summarize()
+	if err != nil || sum.TotalEvents != 1 {
+		t.Fatalf("Summarize: %+v err=%v", sum, err)
+	}
+	if !strings.Contains(FormatSummaryTable(sum), "fs.stat") {
+		t.Fatalf("summary table: %s", FormatSummaryTable(sum))
+	}
+}
+
+func TestAgentAuditReportNotification(t *testing.T) {
+	logger, err := Open(filepath.Join(t.TempDir(), "report.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	root := t.TempDir()
+	mapper, err := pathmap.NewMapper(pathmap.Config{
+		WorkspacePrefix: "/workspace", HostRoot: root, CaseSensitive: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := agent.New(agent.Config{
+		ListenAddr: "127.0.0.1:0", AuthToken: "audit-tok", Mapper: mapper, Auditor: logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := ag.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	client := transport.NewClient(transport.ClientConfig{
+		URL: "ws://" + addr + protocol.TunnelPath, AuthToken: "audit-tok",
+	})
+	if err := client.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	var openResp protocol.SessionOpenResponse
+	if err := client.Call(context.Background(), "sess-rpt", "", protocol.MethodSessionOpen, protocol.SessionOpenRequest{
+		SessionID: "sess-rpt",
+	}, &openResp); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = client.Notify(context.Background(), "sess-rpt", protocol.MethodAuditReport, protocol.AuditReportNotification{
+		Category:  "sys",
+		Operation: "sys.virtual_cmd",
+		Command:   "uname -a",
+		Detail:    "exit=0",
+		Bytes:     16,
+	})
+
+	time.Sleep(50 * time.Millisecond)
+	rows, err := logger.QueryRecent("sess-rpt", 5)
+	if err != nil {
+		t.Fatalf("QueryRecent: %v", err)
+	}
+	var saw bool
+	for _, r := range rows {
+		if r.Operation == "sys.virtual_cmd" && r.Bytes == 16 && r.Detail == "exit=0" {
+			saw = true
+			break
+		}
+	}
+	if !saw {
+		t.Fatalf("expected sys.virtual_cmd audit row, got: %+v", rows)
 	}
 }

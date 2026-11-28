@@ -9,13 +9,16 @@ type AuditEvent struct {
 	Timestamp  time.Time
 	SessionID  string
 	DeviceID   string
-	Category   string // fs, exec, net, session
+	Category   string // fs, exec, net, session, sys
 	Operation  string
 	Path       string
 	Command    string
 	Result     string // ok, denied, error
 	DurationMs int64
 	Error      string
+	Bytes      int64
+	Errno      string
+	Detail     string
 }
 
 type PolicyChecker interface {

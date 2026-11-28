@@ -2,15 +2,15 @@
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fusebox_protocol::control::{self, ControlRequest, ControlStreamFrame};
 use fusebox_protocol::{
-    method, Errno, ExecListResponse, ExecOutputNotification, ExecResizeRequest, ExecSignalRequest,
-    ExecStartRequest, ExecStartResponse, ExecStatusRequest, ExecStatusResponse, ExecStdinRequest,
-    HostMetrics, ProcessInfo, RpcError,
+    method, AuditReportNotification, Errno, ExecListResponse, ExecOutputNotification,
+    ExecResizeRequest, ExecSignalRequest, ExecStartRequest, ExecStartResponse, ExecStatusRequest,
+    ExecStatusResponse, ExecStdinRequest, HostMetrics, ProcessInfo, RpcError,
 };
 use fusebox_transport::Client;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -96,6 +96,8 @@ async fn handle_conn(ctrl: Arc<Controller>, stream: UnixStream) {
                 Err(e) => out.send_err(&e).await,
             }
         }
+        control::OP_AUDIT_REPORT => forward_audit_report(&ctrl, &req, &mut out).await,
+        control::OP_VPROC_READ => vproc_read(&ctrl, &req, &mut out).await,
         _ => {
             out.send(&ControlStreamFrame::error(
                 Errno::NotSup.as_str(),
@@ -117,6 +119,77 @@ async fn resize(client: &Client, exec_id: &str, rows: u16, cols: u16) -> Result<
         cols,
     };
     client.notify(method::EXEC_RESIZE, Some(&r)).await
+}
+
+fn audit_from_request(req: &ControlRequest) -> AuditReportNotification {
+    AuditReportNotification {
+        category: req.category.clone(),
+        operation: req.operation.clone(),
+        path: req.path.clone(),
+        command: req.command.clone(),
+        detail: req.detail.clone(),
+        bytes: req.bytes,
+        duration_ms: req.duration_ms,
+        errno: req.errno.clone(),
+    }
+}
+
+async fn forward_audit_report(ctrl: &Controller, req: &ControlRequest, out: &mut FrameWriter) {
+    let report = audit_from_request(req);
+    match ctrl.emit_audit_report(&report).await {
+        Ok(()) => out.send(&ControlStreamFrame::kind(control::KIND_OK)).await,
+        Err(e) => out.send_err(&e).await,
+    }
+}
+
+fn guest_vproc_host_path(vproc_dir: &Path, guest_path: &str) -> Option<PathBuf> {
+    let guest = guest_path.trim();
+    if !(guest.starts_with("/proc/") || guest.starts_with("/sys/")) {
+        return None;
+    }
+    Some(vproc_dir.join(guest.trim_start_matches('/')))
+}
+
+async fn vproc_read(ctrl: &Controller, req: &ControlRequest, out: &mut FrameWriter) {
+    let Some(vproc_dir) = ctrl.vproc_dir() else {
+        out.send_err(&RpcError::new(Errno::NotSup, "vproc overlay disabled"))
+            .await;
+        return;
+    };
+    let Some(host_path) = guest_vproc_host_path(vproc_dir, &req.path) else {
+        out.send_err(&RpcError::new(Errno::Inval, "invalid vproc path"))
+            .await;
+        return;
+    };
+    let guest_path = req.path.clone();
+    let started = Instant::now();
+    let data = match tokio::task::spawn_blocking(move || std::fs::read(host_path)).await {
+        Ok(Ok(data)) => data,
+        Ok(Err(e)) => {
+            out.send_err(&RpcError::new(Errno::Io, e.to_string())).await;
+            return;
+        }
+        Err(e) => {
+            out.send_err(&RpcError::new(Errno::Io, e.to_string())).await;
+            return;
+        }
+    };
+    let report = AuditReportNotification {
+        category: "sys".into(),
+        operation: "sys.vproc_read".into(),
+        path: guest_path,
+        detail: "exit=0".into(),
+        bytes: data.len() as i64,
+        duration_ms: started.elapsed().as_millis() as i64,
+        ..Default::default()
+    };
+    if let Err(e) = ctrl.emit_audit_report(&report).await {
+        out.send_err(&e).await;
+        return;
+    }
+    let mut frame = ControlStreamFrame::kind(control::KIND_OK);
+    frame.data = data;
+    out.send(&frame).await;
 }
 
 async fn sys_snapshot(ctrl: &Controller, out: &mut FrameWriter) {

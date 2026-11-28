@@ -216,6 +216,8 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 	}
 	sess.mu.Unlock()
 
+	a.recordAuditDetailed(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, "", 0, nil, time.Since(start))
+
 	var seq uint64
 	streamDone := make(chan struct{}, len(streams))
 	for _, s := range streams {
@@ -387,6 +389,7 @@ func (a *Agent) pumpStream(r io.Reader, emit func(data []byte, truncated bool)) 
 }
 
 func (a *Agent) handleExecStatus(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
 	req, err := decodeParams[protocol.ExecStatusRequest](env.Params)
 	if err != nil {
 		return nil, err
@@ -408,7 +411,7 @@ func (a *Agent) handleExecStatus(_ context.Context, sess *sessionState, env *pro
 	running := mp.running
 	exitCode := mp.exitCode
 	mp.mu.Unlock()
-	return protocol.ExecStatusResponse{
+	resp := protocol.ExecStatusResponse{
 		Found:       true,
 		ExecID:      mp.execID,
 		HostPID:     mp.pid,
@@ -417,7 +420,9 @@ func (a *Agent) handleExecStatus(_ context.Context, sess *sessionState, env *pro
 		StartedAtNs: mp.startedAtNs,
 		Command:     a.cfg.Auditor.ScrubString(mp.command),
 		Cwd:         mp.cwd,
-	}, nil
+	}
+	a.recordAuditDetailed(sess.id, "exec", "exec.status", mp.cwd, mp.command, fmt.Sprintf("running=%v", running), 0, nil, time.Since(start))
+	return resp, nil
 }
 
 func (a *Agent) handleExecStdin(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
@@ -444,6 +449,8 @@ func (a *Agent) handleExecStdin(_ context.Context, sess *sessionState, env *prot
 			_ = mp.stdin.Close()
 		}
 	}
+	a.recordAuditDetailed(sess.id, "exec", "exec.stdin", mp.cwd, mp.command,
+		fmt.Sprintf("eof=%v", req.EOF), int64(len(req.Data)), nil, 0)
 	return map[string]bool{"ok": true}, nil
 }
 
@@ -455,6 +462,8 @@ func (a *Agent) handleExecResize(_ context.Context, sess *sessionState, env *pro
 	if err := a.resizeExec(sess, req); err != nil {
 		return nil, err
 	}
+	a.recordAuditDetailed(sess.id, "exec", "exec.resize", "", "",
+		fmt.Sprintf("%dx%d", req.Rows, req.Cols), 0, nil, 0)
 	return map[string]bool{"ok": true}, nil
 }
 
@@ -501,11 +510,12 @@ func (a *Agent) handleExecSignal(_ context.Context, sess *sessionState, env *pro
 	if err := mp.terminate(req.Signal, req.Tree); err != nil {
 		return nil, protocol.ClassifyOSError(err)
 	}
-	a.recordAudit(sess.id, "exec", "exec.signal", mp.cwd, mp.command+" ["+req.Signal+"]", nil, 0)
+	a.recordAuditDetailed(sess.id, "exec", "exec.signal", mp.cwd, mp.command, req.Signal, 0, nil, 0)
 	return map[string]bool{"signaled": true}, nil
 }
 
 func (a *Agent) handleExecList(_ context.Context, sess *sessionState, _ *protocol.Envelope) (any, error) {
+	start := time.Now()
 	sess.mu.Lock()
 	procs := make([]*managedProc, 0, len(sess.procs))
 	for _, p := range sess.procs {
@@ -530,5 +540,8 @@ func (a *Agent) handleExecList(_ context.Context, sess *sessionState, _ *protoco
 			Running:     true,
 		})
 	}
-	return protocol.ExecListResponse{Processes: out}, nil
+	resp := protocol.ExecListResponse{Processes: out}
+	a.recordAuditDetailed(sess.id, "exec", "exec.list", "", "",
+		fmt.Sprintf("procs=%d", len(out)), 0, nil, time.Since(start))
+	return resp, nil
 }

@@ -8,12 +8,15 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/devlink123/fuse-box/internal/fusefs"
+	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/google/uuid"
 )
 
@@ -245,6 +248,7 @@ func (r *Runner) runShimTool(tool string, args []string, cwd string, env []strin
 		if err == nil {
 			handled, rc := HandleSystemCommand(tool, args, snap, r.sendKillVPID, stdout, stderr)
 			if handled {
+				r.emitVirtualCmdAudit(tool, args, "", int64(outLen(stdout)), rc)
 				return rc
 			}
 		}
@@ -265,7 +269,7 @@ func (r *Runner) runShimTool(tool string, args []string, cwd string, env []strin
 	if inv.wantsPTY(argv, false) {
 		return r.execRemotePTY(fullCmd, argv, vCwd, env, inv, stdout, stderr)
 	}
-	return r.execRemote(fullCmd, argv, vCwd, env, stdout, stderr)
+	return r.execRemote(fullCmd, argv, vCwd, env, inv.stdin, stdout, stderr)
 }
 
 func (r *Runner) ExecuteCommandString(commandStr, cwd string, env []string, stdout, stderr io.Writer) int {
@@ -287,6 +291,7 @@ func (r *Runner) executeWithDirectives(commandStr string, directives []string, o
 				snap, err := r.fetchSnapshot()
 				if err == nil {
 					if handled, rc := HandleSystemCommand(exe, words[1:], snap, r.sendKillVPID, stdout, stderr); handled {
+						r.emitVirtualCmdAudit(exe, words[1:], "", int64(outLen(stdout)), rc)
 						return rc
 					}
 				}
@@ -323,7 +328,11 @@ func (r *Runner) executeWithDirectives(commandStr string, directives []string, o
 	if usePTY {
 		return r.execRemotePTY(remoteCmd, nil, vCwd, env, inv, stdout, stderr)
 	}
-	return r.execRemote(remoteCmd, nil, vCwd, env, stdout, stderr)
+	var stdin io.Reader
+	if inv != nil {
+		stdin = inv.stdin
+	}
+	return r.execRemote(remoteCmd, nil, vCwd, env, stdin, stdout, stderr)
 }
 
 func hasNonErrexitDirective(directives []string) bool {
@@ -416,13 +425,83 @@ func (r *Runner) sendKillVPID(vpid int, sig string) error {
 	return nil
 }
 
-func (r *Runner) execRemote(commandStr string, argv []string, vCwd string, env []string, stdout, stderr io.Writer) int {
+func shouldForwardPipeStdin(r io.Reader) bool {
+	if r == nil {
+		return false
+	}
+	f, ok := r.(*os.File)
+	if !ok {
+		return true
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	mode := fi.Mode()
+	if mode&os.ModeCharDevice != 0 {
+		if isTerminal(f) {
+			return false
+		}
+		name := fi.Name()
+		return name != "/dev/null" && name != "NUL"
+	}
+	return mode&os.ModeNamedPipe != 0 || mode.IsRegular()
+}
+
+func (r *Runner) emitVirtualCmdAudit(tool string, args []string, vpath string, nbytes int64, rc int) {
+	if r.ControlSock == "" {
+		return
+	}
+	parts := append([]string{tool}, args...)
+	conn, err := net.Dial("unix", r.ControlSock)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	if err := json.NewEncoder(conn).Encode(fusefs.ControlRequest{
+		Op: "audit_report",
+		Report: &protocol.AuditReportNotification{
+			Category:   "sys",
+			Operation:  "sys.virtual_cmd",
+			Path:       vpath,
+			Command:    strings.Join(parts, " "),
+			Detail:     fmt.Sprintf("exit=%d", rc),
+			Bytes:      nbytes,
+			DurationMs: 0,
+		},
+	}); err != nil {
+		return
+	}
+	// Wait for the controller ack so the host-side audit.report Notify is in flight before we return.
+	var frame fusefs.ControlStreamFrame
+	_ = json.NewDecoder(conn).Decode(&frame)
+}
+
+func outLen(w io.Writer) int {
+	type sizer interface {
+		Len() int
+	}
+	if s, ok := w.(sizer); ok {
+		return s.Len()
+	}
+	return 0
+}
+
+func (r *Runner) execRemote(commandStr string, argv []string, vCwd string, env []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	conn, err := net.Dial("unix", r.ControlSock)
 	if err != nil {
 		fmt.Fprintf(stderr, "fusebox: host proxy unavailable (%v)\n", err)
 		return 126
 	}
 	defer conn.Close()
+
+	var encMu sync.Mutex
+	enc := json.NewEncoder(conn)
+	send := func(m fusefs.ControlRequest) error {
+		encMu.Lock()
+		defer encMu.Unlock()
+		return enc.Encode(m)
+	}
 
 	envMap := parseEnvSlice(env)
 	req := fusefs.ControlRequest{
@@ -434,10 +513,46 @@ func (r *Runner) execRemote(commandStr string, argv []string, vCwd string, env [
 		Shell:          "auto",
 		IdempotencyKey: "pbash-" + uuid.NewString(),
 	}
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
+	if err := send(req); err != nil {
 		fmt.Fprintf(stderr, "fusebox: failed to send exec request: %v\n", err)
 		return 126
 	}
+
+	if shouldForwardPipeStdin(stdin) {
+		go func() {
+			buf := make([]byte, 32*1024)
+			for {
+				n, rErr := stdin.Read(buf)
+				if n > 0 {
+					if send(fusefs.ControlRequest{Op: "stdin", Data: append([]byte(nil), buf[:n]...)}) != nil {
+						return
+					}
+				}
+				if rErr != nil {
+					if rErr == io.EOF {
+						_ = send(fusefs.ControlRequest{Op: "stdin", EOF: true})
+					}
+					return
+				}
+			}
+		}()
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+	go func() {
+		for s := range sigCh {
+			name := s.String()
+			switch s {
+			case syscall.SIGINT:
+				name = "SIGINT"
+			case syscall.SIGTERM:
+				name = "SIGTERM"
+			}
+			_ = send(fusefs.ControlRequest{Op: "signal", Signal: name})
+		}
+	}()
 
 	scanner := bufio.NewScanner(conn)
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)

@@ -84,7 +84,21 @@ const (
 	MethodNetOpen  = "net.open"
 	MethodNetData  = "net.data"
 	MethodNetClose = "net.close"
+
+	MethodAuditReport = "audit.report"
 )
+
+// AuditReportNotification is emitted by guest virtualized system/fs telemetry (proxy-bash, fusefs).
+type AuditReportNotification struct {
+	Category   string `json:"category"`              // "sys" or "fs"
+	Operation  string `json:"operation"`             // e.g. "sys.virtual_cmd", "sys.vproc_read"
+	Path       string `json:"path,omitempty"`        // e.g. "/proc/cpuinfo" or guest cwd
+	Command    string `json:"command,omitempty"`     // e.g. "uname -a", "free -h", "ps aux"
+	Detail     string `json:"detail,omitempty"`      // e.g. "exit=0"
+	Bytes      int64  `json:"bytes,omitempty"`
+	DurationMs int64  `json:"duration_ms,omitempty"`
+	Errno      string `json:"errno,omitempty"`
+}
 
 // Envelope is the multiplexed JSON-RPC 2.0 message frame.
 type Envelope struct {

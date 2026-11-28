@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -50,11 +51,15 @@ type Row struct {
 	DeviceID   string `json:"device_id"`
 	Category   string `json:"category"`
 	Operation  string `json:"operation"`
-	Path       string `json:"path,omitempty"`
-	Command    string `json:"command,omitempty"`
+	// Keep empty strings/zeros in JSONL so DuckDB read_json_auto always materializes a stable schema.
+	Path       string `json:"path"`
+	Command    string `json:"command"`
 	Result     string `json:"result"`
 	DurationMs int64  `json:"duration_ms"`
-	Error      string `json:"error,omitempty"`
+	Error      string `json:"error"`
+	Bytes      int64  `json:"bytes"`
+	Errno      string `json:"errno"`
+	Detail     string `json:"detail"`
 }
 
 // Logger persists real-time session operations into SQLite and exports JSONL for DuckDB analytics.
@@ -91,7 +96,10 @@ CREATE TABLE IF NOT EXISTS audit_events (
     command     TEXT    NOT NULL DEFAULT '',
     result      TEXT    NOT NULL,
     duration_ms INTEGER NOT NULL DEFAULT 0,
-    error       TEXT    NOT NULL DEFAULT ''
+    error       TEXT    NOT NULL DEFAULT '',
+    bytes       INTEGER NOT NULL DEFAULT 0,
+    errno       TEXT    NOT NULL DEFAULT '',
+    detail      TEXT    NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_audit_session_ts ON audit_events(session_id, ts_unix_ms);
 CREATE INDEX IF NOT EXISTS idx_audit_cat_op ON audit_events(category, operation);
@@ -100,11 +108,15 @@ CREATE INDEX IF NOT EXISTS idx_audit_cat_op ON audit_events(category, operation)
 		_ = db.Close()
 		return nil, fmt.Errorf("init audit schema: %w", err)
 	}
+	if err := migrateAuditSchema(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 
 	stmt, err := db.Prepare(`
 INSERT INTO audit_events (
-    ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error, bytes, errno, detail
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -139,6 +151,22 @@ func (l *Logger) ScrubBytes(b []byte) []byte {
 	return []byte(ScrubSecrets(string(b)))
 }
 
+func migrateAuditSchema(db *sql.DB) error {
+	for _, ddl := range []string{
+		`ALTER TABLE audit_events ADD COLUMN bytes INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE audit_events ADD COLUMN errno TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE audit_events ADD COLUMN detail TEXT NOT NULL DEFAULT ''`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
+				continue
+			}
+			return fmt.Errorf("migrate audit schema: %w", err)
+		}
+	}
+	return nil
+}
+
 func (l *Logger) Record(ev agent.AuditEvent) {
 	ts := ev.Timestamp
 	if ts.IsZero() {
@@ -147,6 +175,7 @@ func (l *Logger) Record(ev agent.AuditEvent) {
 	pathClean := ScrubSecrets(ev.Path)
 	cmdClean := ScrubSecrets(ev.Command)
 	errClean := ScrubSecrets(ev.Error)
+	detailClean := ScrubSecrets(ev.Detail)
 
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
@@ -162,6 +191,9 @@ func (l *Logger) Record(ev agent.AuditEvent) {
 		ev.Result,
 		ev.DurationMs,
 		errClean,
+		ev.Bytes,
+		ev.Errno,
+		detailClean,
 	)
 }
 
@@ -175,11 +207,11 @@ func (l *Logger) QueryRecent(sessionID string, limit int) ([]Row, error) {
 	)
 	if sessionID != "" {
 		rows, err = l.db.Query(`
-SELECT id, ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error
+SELECT id, ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error, bytes, errno, detail
 FROM audit_events WHERE session_id = ? ORDER BY id DESC LIMIT ?`, sessionID, limit)
 	} else {
 		rows, err = l.db.Query(`
-SELECT id, ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error
+SELECT id, ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error, bytes, errno, detail
 FROM audit_events ORDER BY id DESC LIMIT ?`, limit)
 	}
 	if err != nil {
@@ -193,7 +225,7 @@ FROM audit_events ORDER BY id DESC LIMIT ?`, limit)
 		if err := rows.Scan(
 			&r.ID, &r.TsUnixMs, &r.TsISO, &r.SessionID, &r.DeviceID,
 			&r.Category, &r.Operation, &r.Path, &r.Command, &r.Result,
-			&r.DurationMs, &r.Error,
+			&r.DurationMs, &r.Error, &r.Bytes, &r.Errno, &r.Detail,
 		); err != nil {
 			return nil, err
 		}
@@ -205,7 +237,7 @@ FROM audit_events ORDER BY id DESC LIMIT ?`, limit)
 // ExportJSONL streams audit records in newline-delimited JSON ready for DuckDB read_json_auto().
 func (l *Logger) ExportJSONL(w io.Writer) (int64, error) {
 	rows, err := l.db.Query(`
-SELECT id, ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error
+SELECT id, ts_unix_ms, ts_iso, session_id, device_id, category, operation, path, command, result, duration_ms, error, bytes, errno, detail
 FROM audit_events ORDER BY id ASC`)
 	if err != nil {
 		return 0, err
@@ -219,7 +251,7 @@ FROM audit_events ORDER BY id ASC`)
 		if err := rows.Scan(
 			&r.ID, &r.TsUnixMs, &r.TsISO, &r.SessionID, &r.DeviceID,
 			&r.Category, &r.Operation, &r.Path, &r.Command, &r.Result,
-			&r.DurationMs, &r.Error,
+			&r.DurationMs, &r.Error, &r.Bytes, &r.Errno, &r.Detail,
 		); err != nil {
 			return count, err
 		}
@@ -243,13 +275,54 @@ FROM audit_events ORDER BY id ASC`)
 
 // DuckDBAnalyticsSQL returns a starter DuckDB script for offline aggregation over exported JSONL.
 func DuckDBAnalyticsSQL(jsonlPath string) string {
-	return fmt.Sprintf(`CREATE OR REPLACE TABLE audit_events AS SELECT * FROM read_json_auto('%s');
--- Slowest commands
-SELECT command, COUNT(*) AS runs, AVG(duration_ms) AS avg_ms, MAX(duration_ms) AS max_ms
-FROM audit_events WHERE category = 'exec' GROUP BY command ORDER BY max_ms DESC LIMIT 20;
--- Most frequently modified files
-SELECT path, COUNT(*) AS writes
-FROM audit_events WHERE category = 'fs' AND operation IN ('fs.write_all', 'fs.create', 'fs.unlink', 'fs.rename')
-GROUP BY path ORDER BY writes DESC LIMIT 20;
-`, jsonlPath)
+	escaped := strings.ReplaceAll(jsonlPath, "'", "''")
+	return fmt.Sprintf(`CREATE OR REPLACE TABLE audit_events AS
+SELECT
+  id, ts_unix_ms, ts_iso, session_id, device_id, category, operation,
+  COALESCE(path, '') AS path,
+  COALESCE(command, '') AS command,
+  result, duration_ms,
+  COALESCE(error, '') AS error,
+  COALESCE(bytes, 0) AS bytes,
+  COALESCE(errno, '') AS errno,
+  COALESCE(detail, '') AS detail
+FROM read_json_auto('%s');
+CREATE OR REPLACE VIEW v_api_coverage AS
+SELECT category, operation,
+       COUNT(*) AS total_calls,
+       SUM(CASE WHEN result = 'ok' THEN 1 ELSE 0 END) AS ok_calls,
+       SUM(CASE WHEN result = 'denied' THEN 1 ELSE 0 END) AS denied_calls,
+       SUM(CASE WHEN result = 'error' THEN 1 ELSE 0 END) AS error_calls,
+       COALESCE(SUM(bytes), 0) AS total_bytes,
+       AVG(duration_ms) AS avg_ms,
+       MAX(duration_ms) AS max_ms
+FROM audit_events
+GROUP BY category, operation;
+CREATE OR REPLACE VIEW v_fs_activity AS
+SELECT path, operation,
+       COUNT(*) AS ops,
+       SUM(bytes) AS total_bytes,
+       SUM(CASE WHEN result <> 'ok' THEN 1 ELSE 0 END) AS non_ok
+FROM audit_events
+WHERE category = 'fs' AND path <> ''
+GROUP BY path, operation
+ORDER BY ops DESC;
+CREATE OR REPLACE VIEW v_sys_api_activity AS
+SELECT operation, path, command,
+       COUNT(*) AS calls,
+       COALESCE(SUM(bytes), 0) AS total_bytes,
+       AVG(duration_ms) AS avg_ms
+FROM audit_events
+WHERE category = 'sys'
+GROUP BY operation, path, command
+ORDER BY calls DESC;
+CREATE OR REPLACE VIEW v_security_events AS
+SELECT *
+FROM audit_events
+WHERE result = 'denied'
+   OR path LIKE '%%[REDACTED]%%'
+   OR command LIKE '%%[REDACTED]%%'
+   OR error LIKE '%%[REDACTED]%%'
+   OR detail LIKE '%%[REDACTED]%%';
+`, escaped)
 }

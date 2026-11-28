@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/vproc"
@@ -160,7 +161,8 @@ except OSError as e:
 	}()
 
 	// Host netns must NOT be able to dial the listener bound inside sandbox netns!
-	if hc, hErr := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", inNsPort)); hErr == nil {
+	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
+	if hc, hErr := dialer.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", inNsPort)); hErr == nil {
 		_ = hc.Close()
 		t.Fatalf("listener bound in sandbox netns unexpectedly reachable on host 127.0.0.1:%d", inNsPort)
 	}

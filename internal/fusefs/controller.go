@@ -61,6 +61,7 @@ type ControlRequest struct {
 	Shell          string               `json:"shell,omitempty"`
 	TimeoutMs      int64                `json:"timeout_ms,omitempty"`
 	IdempotencyKey string               `json:"idempotency_key,omitempty"`
+	Report         *protocol.AuditReportNotification `json:"report,omitempty"`
 }
 
 // ControlStreamFrame is streamed from Controller back to proxy-bash over the Unix socket.
@@ -523,6 +524,12 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 
 	case "exec_run":
 		c.runControlExec(ctx, connClosed, inbound, enc, req)
+
+	case "audit_report":
+		if req.Report != nil {
+			_ = c.client.Notify(ctx, c.cfg.SessionID, protocol.MethodAuditReport, *req.Report)
+		}
+		_ = enc.Encode(ControlStreamFrame{Kind: "ok"})
 
 	case "exec_resize":
 		if err := c.ResizeExec(ctx, req.ExecID, req.Rows, req.Cols); err != nil {

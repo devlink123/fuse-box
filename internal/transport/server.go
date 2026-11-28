@@ -2,6 +2,7 @@ package transport
 
 import (
 	"crypto/subtle"
+	"crypto/tls"
 	"net"
 	"net/http"
 	"strings"
@@ -15,6 +16,9 @@ import (
 type ServerConfig struct {
 	ListenAddr   string
 	AuthToken    string
+	TLSConfig    *tls.Config
+	TLSCertFile  string
+	TLSKeyFile   string
 	SimulatedRTT time.Duration
 	MaxInFlight  int
 	OnPeer       func(peer *Peer, req *http.Request)
@@ -55,8 +59,31 @@ func NewServer(cfg ServerConfig) *Server {
 	return s
 }
 
+func (s *Server) serverTLSConfig() (*tls.Config, error) {
+	if s.cfg.TLSConfig != nil {
+		return s.cfg.TLSConfig.Clone(), nil
+	}
+	if s.cfg.TLSCertFile != "" && s.cfg.TLSKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(s.cfg.TLSCertFile, s.cfg.TLSKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}, nil
+	}
+	return nil, nil
+}
+
 func (s *Server) Start() (string, error) {
-	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
+	tlsCfg, err := s.serverTLSConfig()
+	if err != nil {
+		return "", err
+	}
+	var ln net.Listener
+	if tlsCfg != nil {
+		ln, err = tls.Listen("tcp", s.cfg.ListenAddr, tlsCfg)
+	} else {
+		ln, err = net.Listen("tcp", s.cfg.ListenAddr)
+	}
 	if err != nil {
 		return "", err
 	}

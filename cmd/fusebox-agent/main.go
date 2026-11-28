@@ -2,7 +2,6 @@ package main
 
 import (
 	"flag"
-	"fmt"
 	"log"
 	"os"
 	"os/signal"
@@ -36,6 +35,7 @@ func main() {
 	readOnly := fs.Bool("read-only", false, "Serve workspace in read-only mode")
 	filterSys := fs.Bool("filter-system-files", true, "Hide desktop.ini and Thumbs.db from directory listings")
 	simRTT := fs.Duration("simulated-rtt", 0, "Artificial round-trip latency for relay testing (e.g. 100ms)")
+	auditReads := fs.Bool("audit-reads", true, "Record FS read/stat/list operations in the audit log")
 	var af approvalFlags
 	fs.StringVar(&af.Mode, "approval-mode", "auto",
 		"Approval channel for RequireApproval operations (hardware flash, delete): deny|tty|webhook|desktop|command|auto. "+
@@ -101,6 +101,7 @@ func main() {
 		FilterSystemFiles: *filterSys,
 		EnableWatcher:     true,
 		SimulatedRTT:      *simRTT,
+		AuditReads:        auditReads,
 	})
 	if err != nil {
 		log.Fatalf("agent init failed: %v", err)
@@ -117,32 +118,4 @@ func main() {
 	log.Printf("shutting down fusebox-agent...")
 	_ = ag.Close()
 	time.Sleep(50 * time.Millisecond)
-}
-
-func runAuditExport(args []string) {
-	fs := flag.NewFlagSet("fusebox-agent audit-export", flag.ExitOnError)
-	auditDB := fs.String("audit-db", "fusebox-audit.db", "SQLite audit database file")
-	outPath := fs.String("out", "fusebox-audit.jsonl", "Output JSONL file for DuckDB analytics")
-	printSQL := fs.Bool("print-duckdb-sql", true, "Print starter DuckDB analytics SQL")
-	_ = fs.Parse(args)
-
-	logger, err := audit.Open(*auditDB)
-	if err != nil {
-		log.Fatalf("open audit db: %v", err)
-	}
-	defer logger.Close()
-
-	f, err := os.Create(*outPath)
-	if err != nil {
-		log.Fatalf("create %s: %v", *outPath, err)
-	}
-	count, err := logger.ExportJSONL(f)
-	_ = f.Close()
-	if err != nil {
-		log.Fatalf("export jsonl: %v", err)
-	}
-	fmt.Printf("Exported %d audit events to %s\n", count, *outPath)
-	if *printSQL {
-		fmt.Printf("\n--- DuckDB Analytics SQL ---\n%s", audit.DuckDBAnalyticsSQL(*outPath))
-	}
 }

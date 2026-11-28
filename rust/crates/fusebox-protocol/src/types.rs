@@ -492,6 +492,26 @@ pub struct ExecExitNotification {
     pub duration_ms: i64,
 }
 
+/// Guest virtualized system/fs telemetry (`audit.report` notification).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AuditReportNotification {
+    pub category: String,
+    pub operation: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub command: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub bytes: i64,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub duration_ms: i64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub errno: String,
+}
+
 // ---------------------------------------------------------------------------
 // TCP stream relay.
 
@@ -528,12 +548,33 @@ pub struct NetCloseNotification {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::method;
 
     fn enc<T: Serialize>(v: &T) -> String {
         serde_json::to_string(v).unwrap()
     }
 
     // Expected strings below are exactly what Go `json.Marshal` emits for the same values.
+
+    #[test]
+    fn audit_report_notification_wire_format() {
+        let n = AuditReportNotification {
+            category: "sys".into(),
+            operation: "sys.virtual_cmd".into(),
+            command: "uname -a".into(),
+            detail: "exit=0".into(),
+            bytes: 64,
+            duration_ms: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            enc(&n),
+            r#"{"category":"sys","operation":"sys.virtual_cmd","command":"uname -a","detail":"exit=0","bytes":64,"duration_ms":1}"#
+        );
+        let env = crate::Envelope::notification(method::AUDIT_REPORT, "sess-1", Some(&n)).unwrap();
+        assert_eq!(env.method, "audit.report");
+        assert_eq!(env.session_id, "sess-1");
+    }
 
     #[test]
     fn write_all_request_wire_format() {

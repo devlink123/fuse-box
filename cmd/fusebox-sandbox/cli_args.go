@@ -1,0 +1,203 @@
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/devlink123/fuse-box/internal/sandbox"
+)
+
+type forwardList []string
+
+func (f *forwardList) String() string { return strings.Join(*f, ",") }
+func (f *forwardList) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+// sandboxCLIOptions captures parsed fusebox-sandbox CLI flags (excluding the driver re-exec hook).
+type sandboxCLIOptions struct {
+	Driver                   string
+	ServerURL                string
+	AuthToken                string
+	SessionID                string
+	StateRoot                string
+	ProxyBash                string
+	ClaudeDir                string
+	Seccomp                  bool
+	MemMB                    int
+	CPUs                     float64
+	OCIImage                 string
+	OCISocket                string
+	OCINetwork               string
+	OCIUserns                string
+	FirecrackerBin           string
+	JailerBin                string
+	AllowUnjailedFirecracker bool
+	KernelImagePath          string
+	RootfsImagePath          string
+	VirtiofsdBin             string
+	WorkspaceHostMount       string
+	VirtioFSTag              string
+	VsockControlPort         uint32
+	VsockTunnelPort          uint32
+	HostTunnelTarget         string
+	HostTunnelToken          string
+	SimulatedRTT             time.Duration
+	ForwardPorts             []string
+	Command                  []string
+}
+
+func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
+	fs := flag.NewFlagSet("fusebox-sandbox", flag.ContinueOnError)
+	fs.SetOutput(os.NewFile(0, os.DevNull))
+
+	driver := fs.String("driver", "namespace", "Sandbox backend")
+	serverURL := fs.String("server", "ws://127.0.0.1:8765/v1/tunnel", "Host Agent WebSocket tunnel URL")
+	token := fs.String("token", os.Getenv("FUSEBOX_TOKEN"), "Tunnel Bearer authentication token")
+	sessionID := fs.String("session", "", "Optional explicit session ID")
+	stateRoot := fs.String("state-dir", "", "Host directory for session mounts and state")
+	proxyBash := fs.String("proxy-bash", "", "Path to proxy-bash binary")
+	claudeDir := fs.String("claude-dir", "", "Optional ~/.claude directory to sync via portable whitelist")
+	seccomp := fs.Bool("seccomp", true, "Enable BPF/OCI seccomp syscall filter")
+	memMB := fs.Int("memory-mb", 2048, "Sandbox memory limit in MiB")
+	cpus := fs.Float64("cpus", 2.0, "Sandbox CPU limit")
+	ociImage := fs.String("oci-image", "debian:bookworm-slim", "OCI container image")
+	ociSocket := fs.String("oci-socket", "", "Optional explicit KIRI_SOCKET or Docker Unix socket")
+	ociNetwork := fs.String("oci-network", "none", "OCI container network mode")
+	ociUserns := fs.String("oci-userns", "", "OCI container userns mode")
+	fcBin := fs.String("fc-bin", "", "Firecracker VMM binary path")
+	fcJailer := fs.String("fc-jailer", "", "Firecracker jailer binary path")
+	fcAllowUnjailed := fs.Bool("fc-allow-unjailed", false, "Allow running Firecracker without jailer")
+	fcKernel := fs.String("fc-kernel", "", "Firecracker vmlinux image path")
+	fcRootfs := fs.String("fc-rootfs", "", "Firecracker ext4 rootfs image path")
+	fcVirtiofsd := fs.String("fc-virtiofsd", "", "Path to virtiofsd binary for /workspace sharing")
+	fcWorkspaceMount := fs.String("fc-workspace-mount", "", "Host directory exported into guest /workspace via virtiofsd")
+	fcVirtiofsTag := fs.String("fc-virtiofs-tag", "", "Virtio-fs mount tag inside guest")
+	fcControlVsockPort := fs.Uint("fc-control-vsock-port", uint(sandbox.DefaultVsockControlPort), "Guest->host vsock port for control socket bridge")
+	fcTunnelVsockPort := fs.Uint("fc-tunnel-vsock-port", uint(sandbox.DefaultVsockTunnelPort), "Guest->host vsock port for tunnel bridge")
+	fcTunnelTarget := fs.String("fc-tunnel-target", "", "Upstream Host Agent WebSocket URL for vsock tunnel bridge")
+	fcTunnelToken := fs.String("fc-tunnel-token", "", "Bearer token for vsock tunnel bridge (never logged)")
+	simRTT := fs.Duration("simulated-rtt", 0, "Simulated relay RTT latency")
+	var forwards forwardList
+	fs.Var(&forwards, "forward", "Forward TCP port [localPort:]remotePort (repeatable)")
+
+	if err := fs.Parse(args); err != nil {
+		return sandboxCLIOptions{}, err
+	}
+
+	opts := sandboxCLIOptions{
+		Driver:                   *driver,
+		ServerURL:                *serverURL,
+		AuthToken:                *token,
+		SessionID:                *sessionID,
+		StateRoot:                *stateRoot,
+		ProxyBash:                *proxyBash,
+		ClaudeDir:                *claudeDir,
+		Seccomp:                  *seccomp,
+		MemMB:                    *memMB,
+		CPUs:                     *cpus,
+		OCIImage:                 *ociImage,
+		OCISocket:                *ociSocket,
+		OCINetwork:               *ociNetwork,
+		OCIUserns:                *ociUserns,
+		FirecrackerBin:           *fcBin,
+		JailerBin:                *fcJailer,
+		AllowUnjailedFirecracker: *fcAllowUnjailed,
+		KernelImagePath:          *fcKernel,
+		RootfsImagePath:          *fcRootfs,
+		VirtiofsdBin:             *fcVirtiofsd,
+		WorkspaceHostMount:       *fcWorkspaceMount,
+		VirtioFSTag:              *fcVirtiofsTag,
+		VsockControlPort:         uint32(*fcControlVsockPort),
+		VsockTunnelPort:          uint32(*fcTunnelVsockPort),
+		HostTunnelTarget:         *fcTunnelTarget,
+		HostTunnelToken:          *fcTunnelToken,
+		SimulatedRTT:             *simRTT,
+		ForwardPorts:             forwards,
+		Command:                  fs.Args(),
+	}
+	if len(opts.Command) == 0 {
+		opts.Command = []string{"bash"}
+	}
+	if opts.VsockControlPort == 0 {
+		opts.VsockControlPort = sandbox.DefaultVsockControlPort
+	}
+	if opts.VsockTunnelPort == 0 {
+		opts.VsockTunnelPort = sandbox.DefaultVsockTunnelPort
+	}
+	if opts.VirtioFSTag == "" {
+		opts.VirtioFSTag = sandbox.DefaultVirtioFSTag
+	}
+	return opts, nil
+}
+
+func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, error) {
+	var fwdRules []sandbox.PortForwardRule
+	for _, raw := range o.ForwardPorts {
+		lp, rp, err := parseFwd(raw)
+		if err != nil {
+			return sandbox.OrchestratorConfig{}, fmt.Errorf("invalid --forward %q: %w", raw, err)
+		}
+		fwdRules = append(fwdRules, sandbox.PortForwardRule{
+			LocalListen: fmt.Sprintf("127.0.0.1:%d", lp),
+			RemoteHost:  "127.0.0.1",
+			RemotePort:  rp,
+		})
+	}
+	return sandbox.OrchestratorConfig{
+		DriverName:               o.Driver,
+		StateRootDir:             o.StateRoot,
+		SessionID:                o.SessionID,
+		ServerURL:                o.ServerURL,
+		AuthToken:                o.AuthToken,
+		ProxyBashBin:             o.ProxyBash,
+		ClaudeGlobalSrc:          o.ClaudeDir,
+		GuestWorkspace:           "/workspace",
+		EnableSeccomp:            o.Seccomp,
+		Limits: sandbox.ResourceLimits{
+			MemoryMB: o.MemMB,
+			CPUs:     o.CPUs,
+			MaxPIDs:  256,
+		},
+		ForwardPorts:             fwdRules,
+		OCIImage:                 o.OCIImage,
+		OCISocket:                o.OCISocket,
+		OCINetwork:               o.OCINetwork,
+		OCIUserns:                o.OCIUserns,
+		FirecrackerBin:           o.FirecrackerBin,
+		JailerBin:                o.JailerBin,
+		AllowUnjailedFirecracker: o.AllowUnjailedFirecracker,
+		KernelImagePath:          o.KernelImagePath,
+		RootfsImagePath:          o.RootfsImagePath,
+		VirtiofsdBin:             o.VirtiofsdBin,
+		WorkspaceHostMount:       o.WorkspaceHostMount,
+		VirtioFSTag:              o.VirtioFSTag,
+		VsockControlPort:         o.VsockControlPort,
+		VsockTunnelPort:          o.VsockTunnelPort,
+		HostTunnelTarget:         o.HostTunnelTarget,
+		HostTunnelToken:          o.HostTunnelToken,
+		SimulatedRTT:             o.SimulatedRTT,
+	}, nil
+}
+
+func parseFwd(s string) (int, int, error) {
+	parts := strings.Split(s, ":")
+	if len(parts) == 1 {
+		p, err := strconv.Atoi(parts[0])
+		return p, p, err
+	}
+	if len(parts) == 2 {
+		lp, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return 0, 0, err
+		}
+		rp, err := strconv.Atoi(parts[1])
+		return lp, rp, err
+	}
+	return 0, 0, fmt.Errorf("expected PORT or LOCAL_PORT:REMOTE_PORT")
+}

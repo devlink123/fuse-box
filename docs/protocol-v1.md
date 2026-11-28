@@ -107,6 +107,32 @@ Notification `rpc.cancel` with `{"target_id": "req-1042"}` aborts the in-flight 
 - `session.ping`: Liveness check returning monotonic echo + current `host_metrics`.
 - `sys.info`: Queries current host CPU cores, model, total/free RAM, workspace disk usage (`total_bytes`, `free_bytes`), hostname, username, home dir, OS/arch, and IANA timezone / UTC offset.
 
+### Guest Audit Telemetry Notification (`audit.report`)
+
+Fire-and-forget notification (no `id`) from guest daemons (`fusebox-fused`, `proxy-bash`) reporting virtualized system commands or synthetic `/proc` reads that never became host RPCs:
+
+```json
+{
+  "jsonrpc": "2.0",
+  "method": "audit.report",
+  "session_id": "sess-9a1f",
+  "params": {
+    "category": "sys",
+    "operation": "sys.virtual_cmd",
+    "path": "/proc/cpuinfo",
+    "command": "uname -a",
+    "detail": "exit=0",
+    "bytes": 128,
+    "duration_ms": 2,
+    "errno": ""
+  }
+}
+```
+
+- `category`: `"sys"` or `"fs"` (invalid categories are dropped; default `"sys"`).
+- `operation`: dotted name; guests may send short names and the host prefixes with `category`.
+- Host `fusebox-agent` sanitizes `path`, `command`, `detail`, and `errno` before SQLite persistence.
+
 ---
 
 ## 4. File Mapping RPCs (`fs.*`)
