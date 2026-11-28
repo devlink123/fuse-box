@@ -18,12 +18,13 @@ import (
 
 var (
 	reBearerToken = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._\-+/=]{8,}`)
-	reKnownTokens = regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,})\b`)
+	reKnownTokens = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,})`)
 	reURLUserInfo = regexp.MustCompile(`(https?://[^/\s:@]+:)([^@\s/]+)(@)`)
-	reEnvSecret   = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL)[A-Z0-9_]*\s*=\s*)([^\s"']+|"[^"]*"|'[^']*')`)
+	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:access_token|auth_token|id_token|refresh_token|token|api_key|apikey|secret|password|passwd|client_secret|sig|signature)=)([^&\s"'#]+)`)
+	reEnvSecret   = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL|ACCESS_KEY)[A-Z0-9_]*\s*=\s*)([^\s"'&/?#;]+|"[^"]*"|'[^']*')`)
 )
 
-// ScrubSecrets redacts token/credential values while keeping variable or header names visible.
+// ScrubSecrets redacts token/credential values while keeping variable, query, or header names visible.
 func ScrubSecrets(s string) string {
 	if s == "" {
 		return s
@@ -31,6 +32,7 @@ func ScrubSecrets(s string) string {
 	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reKnownTokens.ReplaceAllString(s, "[REDACTED]")
 	s = reURLUserInfo.ReplaceAllString(s, "${1}[REDACTED]${3}")
+	s = reQuerySecret.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reEnvSecret.ReplaceAllString(s, "${1}[REDACTED]")
 	return s
 }
@@ -137,6 +139,7 @@ func (l *Logger) Record(ev agent.AuditEvent) {
 	if ts.IsZero() {
 		ts = time.Now()
 	}
+	pathClean := ScrubSecrets(ev.Path)
 	cmdClean := ScrubSecrets(ev.Command)
 	errClean := ScrubSecrets(ev.Error)
 
@@ -149,7 +152,7 @@ func (l *Logger) Record(ev agent.AuditEvent) {
 		ev.DeviceID,
 		ev.Category,
 		ev.Operation,
-		ev.Path,
+		pathClean,
 		cmdClean,
 		ev.Result,
 		ev.DurationMs,

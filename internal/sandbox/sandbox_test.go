@@ -3,8 +3,13 @@
 package sandbox
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,6 +116,113 @@ except OSError as e:
 	if err != nil || rc != 0 || !strings.Contains(stdout.String(), "VSOCK_BLOCKED_OK") {
 		t.Fatalf("expected AF_VSOCK blocked by seccomp: rc=%d err=%v stdout=%q stderr=%q", rc, err, stdout.String(), stderr.String())
 	}
+
+	// 3. Verify CLONE_NEWNET + CLONE_NEWCGROUP isolation:
+	// - /proc/self/ns/net and /proc/self/ns/cgroup differ from host;
+	// - consecutive Exec calls share the persistent sandbox netns;
+	// - host localhost services (e.g. simulated Docker 2375) and internet egress (1.1.1.1:443) are unreachable;
+	// - SandboxNetListener.ListenTCP binds inside the sandbox netns and is reachable only inside the sandbox!
+	hostNetNS, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatalf("read host netns: %v", err)
+	}
+	hostCgroupNS, err := os.Readlink("/proc/self/ns/cgroup")
+	if err != nil {
+		t.Fatalf("read host cgroupns: %v", err)
+	}
+
+	hostSecretLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen host secret port: %v", err)
+	}
+	defer hostSecretLn.Close()
+	hostSecretPort := hostSecretLn.Addr().(*net.TCPAddr).Port
+
+	nlProvider, ok := inst.(SandboxNetListener)
+	if !ok {
+		t.Fatalf("expected namespaceInstance to implement SandboxNetListener")
+	}
+	inNsLn, err := nlProvider.ListenTCP("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenTCP in sandbox netns: %v", err)
+	}
+	defer inNsLn.Close()
+	inNsPort := inNsLn.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, aErr := inNsLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_, _ = c.Write([]byte("SANDBOX_FWD_OK"))
+			_ = c.Close()
+		}
+	}()
+
+	// Host netns must NOT be able to dial the listener bound inside sandbox netns!
+	if hc, hErr := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", inNsPort)); hErr == nil {
+		_ = hc.Close()
+		t.Fatalf("listener bound in sandbox netns unexpectedly reachable on host 127.0.0.1:%d", inNsPort)
+	}
+
+	netProbePy := fmt.Sprintf(`
+import errno, os, socket, sys
+
+net_ns = os.readlink("/proc/self/ns/net")
+cg_ns = os.readlink("/proc/self/ns/cgroup")
+assert net_ns != %q, f"guest shares host netns: {net_ns}"
+assert cg_ns != %q, f"guest shares host cgroupns: {cg_ns}"
+
+# Host localhost secret port must be unreachable (ECONNREFUSED)
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    s.connect(("127.0.0.1", %d))
+    print("HOST_LOCALHOST_REACHABLE")
+    sys.exit(1)
+except OSError as e:
+    assert e.errno == errno.ECONNREFUSED, f"expected ECONNREFUSED on host port, got {e}"
+finally:
+    s.close()
+
+# External internet egress (1.1.1.1:443) must fail immediately with ENETUNREACH
+eg = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+eg.settimeout(1.0)
+try:
+    eg.connect(("1.1.1.1", 443))
+    print("EXTERNAL_EGRESS_REACHABLE")
+    sys.exit(1)
+except OSError as e:
+    assert e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH), f"expected ENETUNREACH, got {e}"
+finally:
+    eg.close()
+
+# In-sandbox forwarded port must succeed!
+fw = socket.create_connection(("127.0.0.1", %d), timeout=2.0)
+data = fw.recv(64).decode()
+fw.close()
+assert data == "SANDBOX_FWD_OK", f"unexpected forward payload: {data}"
+print("NETNS=" + net_ns)
+`, hostNetNS, hostCgroupNS, hostSecretPort, inNsPort)
+
+	var nsLinks []string
+	for run := 0; run < 2; run++ {
+		stdout.Reset()
+		stderr.Reset()
+		rc, err = inst.Exec(context.Background(), ExecRequest{
+			Command: []string{"/usr/bin/python3", "-c", netProbePy},
+			Cwd:     "/workspace",
+			Stdout:  &stdout,
+			Stderr:  &stderr,
+		})
+		if err != nil || rc != 0 {
+			t.Fatalf("netns/cgroupns isolation check #%d failed: rc=%d err=%v stdout=%q stderr=%q", run, rc, err, stdout.String(), stderr.String())
+		}
+		nsLinks = append(nsLinks, strings.TrimSpace(stdout.String()))
+	}
+	if nsLinks[0] != nsLinks[1] {
+		t.Fatalf("expected persistent sandbox netns across Exec calls, got %q vs %q", nsLinks[0], nsLinks[1])
+	}
 }
 
 func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
@@ -144,7 +256,13 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		t.Fatalf("expected conflict error when both source and sandbox modified CLAUDE.md")
 	}
 
-	// Verify OCI (Docker / Kiri) run args and Firecracker config generation.
+	// Verify OCI (Docker / Kiri / Podman) run args and Firecracker config + jailer + vsock streaming.
+	fcTmp := t.TempDir()
+	kernelPath := filepath.Join(fcTmp, "vmlinux")
+	rootfsPath := filepath.Join(fcTmp, "rootfs.ext4")
+	_ = os.WriteFile(kernelPath, []byte("fake-kernel"), 0644)
+	_ = os.WriteFile(rootfsPath, []byte("fake-rootfs"), 0644)
+
 	spec := SessionSpec{
 		SessionID:       "sess-oci-fc",
 		SessionStateDir: t.TempDir(),
@@ -152,8 +270,8 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		VProcDir:        "/tmp/vproc",
 		ControlSock:     "/tmp/run/ctrl.sock",
 		GuestWorkspace:  "/workspace",
-		KernelImagePath: "/var/lib/fc/vmlinux",
-		RootfsImagePath: "/var/lib/fc/rootfs.ext4",
+		KernelImagePath: kernelPath,
+		RootfsImagePath: rootfsPath,
 		HostMetrics:     protocol.HostMetrics{Hostname: "kiri-dev", Timezone: "UTC"},
 	}
 	seccompPath := filepath.Join(spec.SessionStateDir, "seccomp.json")
@@ -162,9 +280,25 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 	}
 	ociArgs := BuildOCIRunArgs(spec, "fusebox-c1", seccompPath, "/tmp/shims")
 	joined := strings.Join(ociArgs, " ")
-	if !strings.Contains(joined, "--cap-drop ALL") || !strings.Contains(joined, "no-new-privileges") {
-		t.Fatalf("missing OCI hardening flags: %s", joined)
+	for _, wantFlag := range []string{
+		"--cap-drop ALL",
+		"no-new-privileges",
+		"--network none",
+		"--userns private",
+		"--read-only",
+		"--tmpfs /tmp:rw,noexec,nosuid,size=256m",
+		"/tmp/run:/opt/fusebox/run:ro",
+	} {
+		if !strings.Contains(joined, wantFlag) {
+			t.Fatalf("missing OCI hardening flag %q in: %s", wantFlag, joined)
+		}
 	}
+	podmanSpec := spec
+	podmanSpec.OCIRuntime = "podman"
+	if !strings.Contains(strings.Join(BuildOCIRunArgs(podmanSpec, "fusebox-p1", seccompPath, "/tmp/shims"), " "), "--userns keep-id") {
+		t.Fatalf("expected podman to default to --userns keep-id")
+	}
+
 	seccompBody, err := os.ReadFile(seccompPath)
 	if err != nil {
 		t.Fatalf("read oci seccomp: %v", err)
@@ -178,6 +312,92 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 	fcCfg, jailerArgs := BuildFirecrackerConfig(spec)
 	if fcCfg.Vsock == nil || fcCfg.Vsock.GuestCID != 3 || len(jailerArgs) == 0 {
 		t.Fatalf("unexpected Firecracker config: %+v, jailer=%v", fcCfg, jailerArgs)
+	}
+	if len(fcCfg.Drives) != 2 || !fcCfg.Drives[0].IsReadOnly || fcCfg.Drives[1].IsReadOnly {
+		t.Fatalf("expected read-only rootfs + writable scratch drive, got: %+v", fcCfg.Drives)
+	}
+
+	// Verify prepareFirecrackerLaunch wires jailer binary + chroot staging by default.
+	execBin, execArgs, apiSock, vsockPath, scratchCreated, err := prepareFirecrackerLaunch(spec, "/usr/bin/firecracker", "/usr/bin/jailer")
+	if err != nil {
+		t.Fatalf("prepareFirecrackerLaunch with jailer: %v", err)
+	}
+	if scratchCreated != "" {
+		defer os.Remove(scratchCreated)
+	}
+	if execBin != "/usr/bin/jailer" {
+		t.Fatalf("expected jailer binary, got %q", execBin)
+	}
+	execJoined := strings.Join(execArgs, " ")
+	if !strings.Contains(execJoined, "--exec-file /usr/bin/firecracker") || !strings.Contains(execJoined, "-- --api-sock /run/firecracker.socket --config-file /firecracker-config.json") {
+		t.Fatalf("unexpected jailer args: %s", execJoined)
+	}
+	if !strings.HasSuffix(apiSock, "/root/run/firecracker.socket") || !strings.HasSuffix(vsockPath, "/root/fc.vsock") {
+		t.Fatalf("unexpected jailed socket paths: api=%s vsock=%s", apiSock, vsockPath)
+	}
+
+	// Verify firecrackerInstance.Exec streams stdin, stdout, stderr, and exit_code over vsock UDS.
+	vsockTestDir, err := os.MkdirTemp("/tmp", "fbx-vsock-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(vsockTestDir)
+	mockVsock := filepath.Join(vsockTestDir, "fc.vsock")
+	vLn, err := net.Listen("unix", mockVsock)
+	if err != nil {
+		t.Fatalf("listen mock vsock: %v", err)
+	}
+	defer vLn.Close()
+
+	go func() {
+		c, aErr := vLn.Accept()
+		if aErr != nil {
+			return
+		}
+		defer c.Close()
+		sc := bufio.NewScanner(c)
+		if !sc.Scan() || sc.Text() != "CONNECT 5000" {
+			return
+		}
+		_, _ = io.WriteString(c, "OK 10500\n")
+		if !sc.Scan() {
+			return
+		}
+		var req fcVsockExecRequest
+		_ = json.Unmarshal(sc.Bytes(), &req)
+		var gotStdin bytes.Buffer
+		if req.StreamStdin {
+			for sc.Scan() {
+				var fr fcVsockFrame
+				_ = json.Unmarshal(sc.Bytes(), &fr)
+				if fr.Kind == "stdin_eof" {
+					break
+				}
+				gotStdin.Write(fr.Data)
+			}
+		}
+		outFrame, _ := json.Marshal(fcVsockFrame{Kind: "stdout", Data: []byte("OUT:" + gotStdin.String())})
+		errFrame, _ := json.Marshal(fcVsockFrame{Kind: "stderr", Data: []byte("ERR:warn-line")})
+		exitFrame, _ := json.Marshal(fcVsockFrame{Kind: "exit", ExitCode: 17})
+		_, _ = c.Write(append(outFrame, '\n'))
+		_, _ = c.Write(append(errFrame, '\n'))
+		_, _ = c.Write(append(exitFrame, '\n'))
+	}()
+
+	fcInst := &firecrackerInstance{id: "fc-1", vsock: mockVsock}
+	var fcOut, fcErr bytes.Buffer
+	rc, err := fcInst.Exec(context.Background(), ExecRequest{
+		Command: []string{"/bin/cat"},
+		Cwd:     "/workspace",
+		Stdin:   strings.NewReader("hello-vsock"),
+		Stdout:  &fcOut,
+		Stderr:  &fcErr,
+	})
+	if err != nil || rc != 17 {
+		t.Fatalf("firecrackerInstance.Exec expected rc=17 err=nil, got rc=%d err=%v", rc, err)
+	}
+	if fcOut.String() != "OUT:hello-vsock" || fcErr.String() != "ERR:warn-line" {
+		t.Fatalf("unexpected firecracker vsock stdio: stdout=%q stderr=%q", fcOut.String(), fcErr.String())
 	}
 }
 

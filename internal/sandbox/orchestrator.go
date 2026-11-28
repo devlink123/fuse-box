@@ -19,25 +19,30 @@ type PortForwardRule struct {
 }
 
 type OrchestratorConfig struct {
-	DriverName        string // "namespace", "oci", "firecracker"
-	StateRootDir      string
-	SessionID         string
-	ServerURL         string
-	AuthToken         string
-	ProxyBashBin      string
-	ClaudeGlobalSrc   string
-	GuestWorkspace    string
-	EnableSeccomp     bool
-	Limits            ResourceLimits
-	ForwardPorts      []PortForwardRule
-	ExtraEnv          map[string]string
-	OCIRuntime        string
-	OCIImage          string
-	OCISocket         string
-	FirecrackerBin    string
-	KernelImagePath   string
-	RootfsImagePath   string
-	SimulatedRTT      time.Duration
+	DriverName               string // "namespace", "oci", "firecracker"
+	StateRootDir             string
+	SessionID                string
+	ServerURL                string
+	AuthToken                string
+	ProxyBashBin             string
+	ClaudeGlobalSrc          string
+	GuestWorkspace           string
+	EnableSeccomp            bool
+	Limits                   ResourceLimits
+	ForwardPorts             []PortForwardRule
+	ExtraEnv                 map[string]string
+	OCIRuntime               string
+	OCIImage                 string
+	OCISocket                string
+	OCINetwork               string
+	OCIUserns                string
+	FirecrackerBin           string
+	JailerBin                string
+	AllowUnjailedFirecracker bool
+	KernelImagePath          string
+	RootfsImagePath          string
+	ScratchImagePath         string
+	SimulatedRTT             time.Duration
 }
 
 // ManagedSession encapsulates the FUSE mount, Controller, PortForwarder, and Sandbox Instance for one Cloud Code session.
@@ -102,8 +107,15 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		}
 	}
 
+	cleanupEarly := func() {
+		if shortRunDir != "" {
+			_ = os.RemoveAll(shortRunDir)
+		}
+	}
+
 	if cfg.ProxyBashBin != "" {
 		if err := bashproxy.PopulateShimDir(shimDir, cfg.ProxyBashBin); err != nil {
+			cleanupEarly()
 			return nil, fmt.Errorf("populate shim dir: %w", err)
 		}
 	}
@@ -111,6 +123,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 	if cfg.ClaudeGlobalSrc != "" {
 		dstClaude := filepath.Join(homeDir, ".claude")
 		if _, err := SyncClaudeGlobalDir(cfg.ClaudeGlobalSrc, dstClaude, nil); err != nil {
+			cleanupEarly()
 			return nil, fmt.Errorf("sync ~/.claude whitelist: %w", err)
 		}
 	}
@@ -125,15 +138,58 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		SimulatedRTT:   cfg.SimulatedRTT,
 	})
 	if err := ctrl.Connect(ctx); err != nil {
+		cleanupEarly()
 		return nil, fmt.Errorf("connect tunnel: %w", err)
 	}
 
 	mnt, err := fusefs.MountFUSE(mountDir, ctrl, fusefs.MountOptions{})
 	if err != nil {
 		_ = ctrl.Close()
+		cleanupEarly()
 		return nil, fmt.Errorf("mount FUSE %s: %w", mountDir, err)
 	}
 
+	drv, err := SelectDriver(cfg.DriverName, cfg.OCIRuntime)
+	if err != nil {
+		_ = mnt.Unmount()
+		_ = ctrl.Close()
+		cleanupEarly()
+		return nil, err
+	}
+
+	inst, err := drv.Start(ctx, SessionSpec{
+		SessionID:                cfg.SessionID,
+		SessionStateDir:          stateDir,
+		FUSEMountDir:             mountDir,
+		VProcDir:                 vprocDir,
+		ShimDir:                  shimDir,
+		ProxyBashBin:             cfg.ProxyBashBin,
+		ControlSock:              ctrlSock,
+		GuestWorkspace:           cfg.GuestWorkspace,
+		HostMetrics:              ctrl.HostMetrics(),
+		Limits:                   cfg.Limits,
+		ExtraEnv:                 cfg.ExtraEnv,
+		EnableSeccomp:            cfg.EnableSeccomp,
+		OCIRuntime:               cfg.OCIRuntime,
+		OCIImage:                 cfg.OCIImage,
+		OCISocket:                cfg.OCISocket,
+		OCINetwork:               cfg.OCINetwork,
+		OCIUserns:                cfg.OCIUserns,
+		FirecrackerBin:           cfg.FirecrackerBin,
+		JailerBin:                cfg.JailerBin,
+		AllowUnjailedFirecracker: cfg.AllowUnjailedFirecracker,
+		KernelImagePath:          cfg.KernelImagePath,
+		RootfsImagePath:          cfg.RootfsImagePath,
+		ScratchImagePath:         cfg.ScratchImagePath,
+	})
+	if err != nil {
+		_ = mnt.Unmount()
+		_ = ctrl.Close()
+		cleanupEarly()
+		return nil, err
+	}
+
+	netListenerProvider, hasSandboxNetns := inst.(SandboxNetListener)
 	for _, fwd := range cfg.ForwardPorts {
 		rHost := fwd.RemoteHost
 		if rHost == "" {
@@ -143,44 +199,25 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		if listen == "" {
 			listen = fmt.Sprintf("127.0.0.1:%d", fwd.RemotePort)
 		}
-		if _, err := ctrl.PortForwarder().Bind(listen, rHost, fwd.RemotePort); err != nil {
+		if hasSandboxNetns {
+			ln, lErr := netListenerProvider.ListenTCP(listen)
+			if lErr != nil {
+				_ = inst.Stop(ctx)
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("bind sandbox netns port forward %s -> %s:%d: %w", listen, rHost, fwd.RemotePort, lErr)
+			}
+			ctrl.PortForwarder().ServeListener(ln, rHost, fwd.RemotePort)
+			continue
+		}
+		if _, bErr := ctrl.PortForwarder().Bind(listen, rHost, fwd.RemotePort); bErr != nil {
+			_ = inst.Stop(ctx)
 			_ = mnt.Unmount()
 			_ = ctrl.Close()
-			return nil, fmt.Errorf("bind port forward %s -> %s:%d: %w", listen, rHost, fwd.RemotePort, err)
+			cleanupEarly()
+			return nil, fmt.Errorf("bind port forward %s -> %s:%d: %w", listen, rHost, fwd.RemotePort, bErr)
 		}
-	}
-
-	drv, err := SelectDriver(cfg.DriverName, cfg.OCIRuntime)
-	if err != nil {
-		_ = mnt.Unmount()
-		_ = ctrl.Close()
-		return nil, err
-	}
-
-	inst, err := drv.Start(ctx, SessionSpec{
-		SessionID:       cfg.SessionID,
-		SessionStateDir: stateDir,
-		FUSEMountDir:    mountDir,
-		VProcDir:        vprocDir,
-		ShimDir:         shimDir,
-		ProxyBashBin:    cfg.ProxyBashBin,
-		ControlSock:     ctrlSock,
-		GuestWorkspace:  cfg.GuestWorkspace,
-		HostMetrics:     ctrl.HostMetrics(),
-		Limits:          cfg.Limits,
-		ExtraEnv:        cfg.ExtraEnv,
-		EnableSeccomp:   cfg.EnableSeccomp,
-		OCIRuntime:      cfg.OCIRuntime,
-		OCIImage:        cfg.OCIImage,
-		OCISocket:       cfg.OCISocket,
-		FirecrackerBin:  cfg.FirecrackerBin,
-		KernelImagePath: cfg.KernelImagePath,
-		RootfsImagePath: cfg.RootfsImagePath,
-	})
-	if err != nil {
-		_ = mnt.Unmount()
-		_ = ctrl.Close()
-		return nil, err
 	}
 
 	return &ManagedSession{

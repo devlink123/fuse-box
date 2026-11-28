@@ -22,7 +22,7 @@ func TestPolicyThreeLayersAndHardwareApproval(t *testing.T) {
 	})
 	cfg.Hooks = PluginHooks{
 		// Fail-closed hook check: rewrite "git status" -> "git status --short", deny if command contains "FORBID_BY_HOOK".
-		OnExec: `python3 -c 'import sys, json; d=json.load(sys.stdin); print(json.dumps({"allow": False, "reason": "hook blocked"} if "FORBID_BY_HOOK" in d["command"] else {"allow": True, "rewrite_command": "git status --short" if d["command"]=="git status" else ""}))'`,
+		OnExec:        `python3 -c 'import sys, json; d=json.load(sys.stdin); print(json.dumps({"allow": False, "reason": "hook blocked"} if "FORBID_BY_HOOK" in d["command"] else {"allow": True, "rewrite_command": "git status --short" if d["command"]=="git status" else ""}))'`,
 		TimeoutMillis: 2000,
 	}
 
@@ -48,9 +48,28 @@ func TestPolicyThreeLayersAndHardwareApproval(t *testing.T) {
 		t.Fatalf("expected /src write to succeed: %v", err)
 	}
 
-	// 2. Strict template & metacharacter filter: python3 -c and shell chaining rejected.
-	if _, err := eng.CheckExec(context.Background(), "s1", "python3 -c 'import os'", nil, "/"); err == nil {
-		t.Fatalf("expected python3 -c to be denied by DeniedFlags")
+	// 2. Strict template & metacharacter filter: python3 -c, node -e/-p/--print, clustered flags, and shell chaining rejected.
+	for _, deniedCmd := range []string{
+		"python3 -c 'import os'",
+		"python3 -uc 'import os'",
+		"node -e 'console.log(1)'",
+		"node -p 'process.env'",
+		"node --print '1+1'",
+		"node --print='1+1'",
+		"node -p'1+1'",
+		"node -pe '1+1'",
+		"FOO=1 node -p '1+1'",
+		"env node -p '1+1'",
+	} {
+		if _, err := eng.CheckExec(context.Background(), "s1", deniedCmd, nil, "/"); err == nil {
+			t.Fatalf("expected %q to be denied by DeniedFlags", deniedCmd)
+		}
+	}
+	if _, err := eng.CheckExec(context.Background(), "s1", "python3 -mcompileall src", nil, "/"); err != nil {
+		t.Fatalf("expected python3 -mcompileall src to be allowed, got: %v", err)
+	}
+	if _, err := eng.CheckExec(context.Background(), "s1", "node scripts/build.js", nil, "/"); err != nil {
+		t.Fatalf("expected node scripts/build.js to be allowed, got: %v", err)
 	}
 	if _, err := eng.CheckExec(context.Background(), "s1", "git status && rm -rf /", nil, "/"); err == nil {
 		t.Fatalf("expected shell chaining to be denied in strict template mode")

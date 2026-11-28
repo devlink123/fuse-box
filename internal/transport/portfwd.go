@@ -36,6 +36,12 @@ func (pf *PortForwarder) Bind(listenAddr, remoteHost string, remotePort int) (st
 	if err != nil {
 		return "", err
 	}
+	return pf.ServeListener(ln, remoteHost, remotePort), nil
+}
+
+// ServeListener attaches an already-bound TCP listener (for example one created inside a
+// sandbox's isolated CLONE_NEWNET network namespace) to the multiplexed tunnel forwarder.
+func (pf *PortForwarder) ServeListener(ln net.Listener, remoteHost string, remotePort int) string {
 	pf.mu.Lock()
 	pf.listeners = append(pf.listeners, ln)
 	pf.mu.Unlock()
@@ -49,7 +55,7 @@ func (pf *PortForwarder) Bind(listenAddr, remoteHost string, remotePort int) (st
 			go pf.serveConn(conn, remoteHost, remotePort)
 		}
 	}()
-	return ln.Addr().String(), nil
+	return ln.Addr().String()
 }
 
 func (pf *PortForwarder) serveConn(conn net.Conn, remoteHost string, remotePort int) {

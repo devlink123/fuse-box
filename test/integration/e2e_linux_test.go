@@ -73,6 +73,14 @@ func TestEndToEndCloudCodeWorkflowInsideIsolatedSandbox(t *testing.T) {
 	defer hostDevServer.Close()
 	devPort := hostDevServer.Listener.Addr().(*net.TCPAddr).Port
 
+	// Start an unforwarded host-only server (simulating a cloud-host localhost service like Docker 2375)
+	// that MUST NOT be reachable from inside the sandbox's CLONE_NEWNET.
+	hostPrivateServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("CLOUD_HOST_INTERNAL_SECRET"))
+	}))
+	defer hostPrivateServer.Close()
+	hostPrivatePort := hostPrivateServer.Listener.Addr().(*net.TCPAddr).Port
+
 	// Pick an ephemeral free port for sandbox-side localhost port forward.
 	freeLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -188,16 +196,23 @@ assert u.returncode == 0 and "Linux " in u.stdout
 with open("/proc/cpuinfo", "r") as f:
     assert "processor" in f.read()
 
-# 7. Web dev server port-forward verification
+# 7. Web dev server port-forward verification + CLONE_NEWNET isolation check
 with urllib.request.urlopen("http://127.0.0.1:%d/", timeout=5) as resp:
     assert resp.read().decode() == "HOST_VITE_PREVIEW_READY"
 
+import socket
+try:
+    with socket.create_connection(("127.0.0.1", %d), timeout=1.0):
+        raise AssertionError("unforwarded cloud-host localhost port leaked into sandbox!")
+except ConnectionRefusedError:
+    pass
+
 # 8. Irreversible hardware flash command must be blocked by Host Policy without operator approval!
-flash = subprocess.run(["bash", "-c", "openocd -f board.cfg -c program"], cwd="/workspace", capture_output=True, text=True)
+flash = subprocess.run(["bash", "-ec", "openocd -f board.cfg -c program"], cwd="/workspace", capture_output=True, text=True)
 assert flash.returncode != 0, "expected unapproved openocd flash to be denied"
 
 print("E2E_WORKFLOW_ALL_PASSED")
-`, guestFwdPort)
+`, guestFwdPort, hostPrivatePort)
 
 	var stdout, stderr bytes.Buffer
 	rc, err := sess.Instance.Exec(context.Background(), sandbox.ExecRequest{

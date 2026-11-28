@@ -31,7 +31,7 @@ truncate -s "${SIZE_MB}M" "${OUT_IMAGE}"
 mkfs.ext4 -F "${OUT_IMAGE}" >/dev/null
 mount -o loop "${OUT_IMAGE}" "${MNT_DIR}"
 
-mkdir -p "${MNT_DIR}"/{bin,sbin,usr/bin,etc,proc,sys,dev,tmp,workspace,opt/fusebox/shims,opt/fusebox/run,home/sandbox}
+mkdir -p "${MNT_DIR}"/{bin,sbin,usr/bin,etc,proc,sys,dev,tmp,mnt/scratch,workspace,opt/fusebox/shims,opt/fusebox/run,opt/fusebox/vproc,home/sandbox}
 chmod 1777 "${MNT_DIR}/tmp"
 
 install -m 0755 "${BIN_DIR}/fusebox-fused" "${MNT_DIR}/usr/bin/fusebox-fused"
@@ -48,6 +48,22 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev || true
 
+# Rootfs (/dev/vda) is mounted read-only; mount ephemeral scratch (/dev/vdb or tmpfs) for runtime state.
+if [ -b /dev/vdb ]; then
+  mkfs.ext4 -F /dev/vdb >/dev/null 2>&1 || true
+  mount /dev/vdb /mnt/scratch || mount -t tmpfs -o size=256M tmpfs /mnt/scratch
+else
+  mount -t tmpfs -o size=256M tmpfs /mnt/scratch
+fi
+mkdir -p /mnt/scratch/tmp /mnt/scratch/run /mnt/scratch/vproc /mnt/scratch/home
+chmod 1777 /mnt/scratch/tmp
+mount --bind /mnt/scratch/tmp /tmp
+mount --bind /mnt/scratch/run /opt/fusebox/run
+mount --bind /mnt/scratch/vproc /opt/fusebox/vproc
+mount --bind /mnt/scratch/home /home/sandbox
+
+export HOME="/home/sandbox"
+export TMPDIR="/tmp"
 export PATH="/opt/fusebox/shims:/usr/local/bin:/usr/bin:/bin"
 export FUSEBOX_WORKSPACE="/workspace"
 export FUSEBOX_CONTROL_SOCK="/opt/fusebox/run/ctrl.sock"

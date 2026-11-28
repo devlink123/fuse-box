@@ -142,4 +142,26 @@ func TestProxyBashPushDownSysVirtVPIDAndCacheInvalidation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("killed vPID %d did not terminate remote process", vpid)
 	}
+
+	// 5. Combined and prefixed bash -c flags (`-ec`, `-euc`, `-o pipefail -c`).
+	out.Reset()
+	errBuf.Reset()
+	if rc := runner.RunEntrypoint("bash", []string{"-ec", "printf 'ec-flag-ok' > ec_artifact.txt"}, mountDir, os.Environ(), strings.NewReader(""), &out, &errBuf); rc != 0 {
+		t.Fatalf("bash -ec failed: rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if b, rErr := os.ReadFile(filepath.Join(mountDir, "ec_artifact.txt")); rErr != nil || string(b) != "ec-flag-ok" {
+		t.Fatalf("expected ec_artifact.txt written via bash -ec, got %q (%v)", string(b), rErr)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if rc := runner.RunEntrypoint("bash", []string{"-ec", "false; printf 'SHOULD_NOT_APPEAR'"}, mountDir, os.Environ(), strings.NewReader(""), &out, &errBuf); rc == 0 || strings.Contains(out.String(), "SHOULD_NOT_APPEAR") {
+		t.Fatalf("expected bash -ec errexit to abort before second statement: rc=%d out=%q", rc, out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if rc := runner.RunEntrypoint("bash", []string{"-o", "pipefail", "-euc", "printf 'pipefail-ok'"}, mountDir, os.Environ(), strings.NewReader(""), &out, &errBuf); rc != 0 || out.String() != "pipefail-ok" {
+		t.Fatalf("bash -o pipefail -euc failed: rc=%d out=%q stderr=%q", rc, out.String(), errBuf.String())
+	}
 }

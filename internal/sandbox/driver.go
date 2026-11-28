@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"io"
+	"net"
 
 	"github.com/devlink123/fuse-box/internal/protocol"
 )
@@ -31,13 +32,17 @@ type SessionSpec struct {
 	OCIRuntime string // "auto", "kiri", "docker", "podman"
 	OCIImage   string // default "debian:bookworm-slim" or "ubuntu:24.04"
 	OCISocket  string // optional explicit KIRI_SOCKET or DOCKER_HOST unix socket
+	OCINetwork string // default "none" (isolated loopback-only container netns)
+	OCIUserns  string // default "keep-id" on podman, "private" on docker/kiri
 
 	// Firecracker specific options.
-	FirecrackerBin    string
-	JailerBin         string
-	KernelImagePath   string
-	RootfsImagePath   string
-	VsockCID          uint32
+	FirecrackerBin           string
+	JailerBin                string
+	AllowUnjailedFirecracker bool
+	KernelImagePath          string
+	RootfsImagePath          string
+	ScratchImagePath         string
+	VsockCID                 uint32
 }
 
 type ExecRequest struct {
@@ -55,6 +60,13 @@ type Instance interface {
 	DriverName() string
 	Exec(ctx context.Context, req ExecRequest) (exitCode int, err error)
 	Stop(ctx context.Context) error
+}
+
+// SandboxNetListener is optionally implemented by sandbox instances that own an isolated
+// network namespace (such as NamespaceDriver) so port-forward listeners bind inside the
+// guest network namespace rather than on the host network stack.
+type SandboxNetListener interface {
+	ListenTCP(listenAddr string) (net.Listener, error)
 }
 
 // Driver provisions an isolated environment for running Cloud Code against a FUSE-mounted workspace.

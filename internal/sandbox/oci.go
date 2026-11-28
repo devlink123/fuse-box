@@ -152,11 +152,28 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 	if maxPIDs <= 0 {
 		maxPIDs = 256
 	}
+	netMode := spec.OCINetwork
+	if netMode == "" {
+		netMode = "none"
+	}
+	usernsMode := spec.OCIUserns
+	if usernsMode == "" {
+		if spec.OCIRuntime == "podman" {
+			usernsMode = "keep-id"
+		} else {
+			usernsMode = "private"
+		}
+	}
 
 	args := []string{
 		"run", "-d", "--init",
 		"--name", containerName,
 		"--hostname", hn,
+		"--network", netMode,
+		"--userns", usernsMode,
+		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"--read-only",
+		"--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
 		"--security-opt", "seccomp=" + seccompPath,
@@ -164,6 +181,8 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		"--memory", fmt.Sprintf("%dm", memMB),
 		"--cpus", fmt.Sprintf("%.2f", cpus),
 		"--workdir", ws,
+		"-e", "HOME=/home/sandbox",
+		"-e", "TMPDIR=/tmp",
 		"-e", "PATH=/opt/fusebox/shims:/usr/local/bin:/usr/bin:/bin",
 		"-e", "TZ=" + tz,
 		"-e", bashproxy.EnvWorkspaceMount + "=" + ws,
@@ -172,11 +191,24 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		"-v", fmt.Sprintf("%s:/opt/fusebox/shims:ro", stagedShimDir),
 	}
 
+	stagedHome := ""
+	if spec.SessionStateDir != "" {
+		candidate := filepath.Join(spec.SessionStateDir, "home")
+		if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+			stagedHome = candidate
+		}
+	}
+	if stagedHome != "" {
+		args = append(args, "-v", fmt.Sprintf("%s:/home/sandbox:rw", stagedHome))
+	} else {
+		args = append(args, "--tmpfs", "/home/sandbox:rw,nosuid,size=64m")
+	}
+
 	if spec.ControlSock != "" {
 		sockDir := filepath.Dir(spec.ControlSock)
 		guestSock := "/opt/fusebox/run/" + filepath.Base(spec.ControlSock)
 		args = append(args,
-			"-v", fmt.Sprintf("%s:/opt/fusebox/run:rw", sockDir),
+			"-v", fmt.Sprintf("%s:/opt/fusebox/run:ro", sockDir),
 			"-e", bashproxy.EnvControlSock+"="+guestSock,
 		)
 	}

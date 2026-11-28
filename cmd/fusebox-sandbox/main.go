@@ -40,8 +40,12 @@ func main() {
 	cpus := flag.Float64("cpus", 2.0, "Sandbox CPU limit (OCI / Firecracker)")
 	ociImage := flag.String("oci-image", "debian:bookworm-slim", "Container image when using oci/kiri/docker/podman driver")
 	ociSocket := flag.String("oci-socket", "", "Optional explicit KIRI_SOCKET or Docker Unix socket")
+	ociNetwork := flag.String("oci-network", "none", "OCI container network mode (default isolated 'none')")
+	ociUserns := flag.String("oci-userns", "", "OCI container userns mode (default 'keep-id' on podman, 'private' on docker/kiri)")
 	fcKernel := flag.String("fc-kernel", "", "Firecracker vmlinux image path")
 	fcRootfs := flag.String("fc-rootfs", "", "Firecracker ext4 rootfs image path")
+	fcJailer := flag.String("fc-jailer", "", "Optional explicit Firecracker jailer binary path")
+	fcAllowUnjailed := flag.Bool("fc-allow-unjailed", false, "Allow running Firecracker without jailer if jailer is absent")
 	simRTT := flag.Duration("simulated-rtt", 0, "Simulated relay RTT latency")
 	var forwards forwardList
 	flag.Var(&forwards, "forward", "Forward TCP port [localPort:]remotePort (repeatable)")
@@ -98,12 +102,16 @@ func main() {
 			CPUs:     *cpus,
 			MaxPIDs:  256,
 		},
-		ForwardPorts:    fwdRules,
-		OCIImage:        *ociImage,
-		OCISocket:       *ociSocket,
-		KernelImagePath: *fcKernel,
-		RootfsImagePath: *fcRootfs,
-		SimulatedRTT:    *simRTT,
+		ForwardPorts:             fwdRules,
+		OCIImage:                 *ociImage,
+		OCISocket:                *ociSocket,
+		OCINetwork:               *ociNetwork,
+		OCIUserns:                *ociUserns,
+		JailerBin:                *fcJailer,
+		AllowUnjailedFirecracker: *fcAllowUnjailed,
+		KernelImagePath:          *fcKernel,
+		RootfsImagePath:          *fcRootfs,
+		SimulatedRTT:             *simRTT,
 	})
 	if err != nil {
 		log.Fatalf("start sandbox session failed: %v", err)

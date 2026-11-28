@@ -78,34 +78,126 @@ func (r *Runner) RunEntrypoint(argv0 string, args []string, cwd string, env []st
 	}
 }
 
-func (r *Runner) runAsShell(args []string, cwd string, env []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	// Parse standard bash flags: -c "cmd", -lc "cmd", script.sh args...
-	var commandStr string
-	hasCmdFlag := false
+type parsedShellArgs struct {
+	hasCmd          bool
+	commandStr      string
+	shellDirectives []string
+	syntaxErr       string
+}
+
+func parseShellArgs(args []string) parsedShellArgs {
+	var directives []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "-c" || a == "-lc" || a == "-ic" {
+		if a == "--" {
 			if i+1 < len(args) {
-				commandStr = args[i+1]
-				hasCmdFlag = true
-				break
+				return buildScriptInvocation(args[:i], args[i+1:])
 			}
+			break
 		}
-		if strings.HasPrefix(a, "-") {
+		if strings.HasPrefix(a, "--") {
+			if a == "--rcfile" || a == "--init-file" {
+				if i+1 < len(args) {
+					i++
+				}
+			}
 			continue
 		}
-		// Script file execution: e.g., bash /workspace/scripts/build.sh arg1
-		quoted := make([]string, 0, len(args[i:])+1)
-		quoted = append(quoted, "bash")
-		for _, part := range args[i:] {
-			quoted = append(quoted, shellQuote(part))
+		if len(a) > 1 && (a[0] == '-' || a[0] == '+') {
+			prefix := a[0]
+			sawC := false
+			for j := 1; j < len(a); j++ {
+				ch := a[j]
+				if ch == 'o' || ch == 'O' {
+					var optVal string
+					if j+1 < len(a) {
+						optVal = a[j+1:]
+					} else if i+1 < len(args) {
+						i++
+						optVal = args[i]
+					} else {
+						return parsedShellArgs{
+							syntaxErr: fmt.Sprintf("bash: %c%c: option requires an argument", prefix, ch),
+						}
+					}
+					if ch == 'o' {
+						directives = append(directives, fmt.Sprintf("set %co %s", prefix, shellQuote(optVal)))
+					} else {
+						shoptMode := "-s"
+						if prefix == '+' {
+							shoptMode = "-u"
+						}
+						directives = append(directives, fmt.Sprintf("shopt %s %s", shoptMode, shellQuote(optVal)))
+					}
+					break
+				}
+				if ch == 'c' && prefix == '-' {
+					sawC = true
+					continue
+				}
+				switch ch {
+				case 'e', 'u', 'x', 'v', 'f', 'n', 'C', 'a', 'b', 'm', 'p':
+					directives = append(directives, fmt.Sprintf("set %c%c", prefix, ch))
+				}
+			}
+			if sawC {
+				if i+1 >= len(args) {
+					return parsedShellArgs{
+						syntaxErr: "bash: -c: option requires an argument",
+					}
+				}
+				cmdStr := args[i+1]
+				// In `bash -c 'cmd' arg0 arg1 arg2`, args[i+2] sets $0 and args[i+3:] become $1..$N.
+				if i+3 < len(args) {
+					posQuoted := make([]string, 0, len(args[i+3:]))
+					for _, p := range args[i+3:] {
+						posQuoted = append(posQuoted, shellQuote(p))
+					}
+					directives = append(directives, "set -- "+strings.Join(posQuoted, " "))
+				}
+				return parsedShellArgs{
+					hasCmd:          true,
+					commandStr:      cmdStr,
+					shellDirectives: directives,
+				}
+			}
+			continue
 		}
-		commandStr = strings.Join(quoted, " ")
-		hasCmdFlag = true
-		break
+		if a == "-" || a == "+" {
+			if i+1 < len(args) {
+				return buildScriptInvocation(args[:i], args[i+1:])
+			}
+			break
+		}
+		return buildScriptInvocation(args[:i], args[i:])
+	}
+	return parsedShellArgs{shellDirectives: directives}
+}
+
+func buildScriptInvocation(flagArgs, scriptAndArgs []string) parsedShellArgs {
+	quoted := make([]string, 0, 1+len(flagArgs)+len(scriptAndArgs))
+	quoted = append(quoted, "bash")
+	for _, f := range flagArgs {
+		quoted = append(quoted, shellQuote(f))
+	}
+	for _, part := range scriptAndArgs {
+		quoted = append(quoted, shellQuote(part))
+	}
+	return parsedShellArgs{
+		hasCmd:     true,
+		commandStr: strings.Join(quoted, " "),
+	}
+}
+
+func (r *Runner) runAsShell(args []string, cwd string, env []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	parsed := parseShellArgs(args)
+	if parsed.syntaxErr != "" {
+		fmt.Fprintln(stderr, parsed.syntaxErr)
+		return 2
 	}
 
-	if !hasCmdFlag {
+	commandStr := parsed.commandStr
+	if !parsed.hasCmd {
 		// Interactive or stdin-fed bash: read script from stdin if non-empty.
 		b, err := io.ReadAll(stdin)
 		if err != nil || len(strings.TrimSpace(string(b))) == 0 {
@@ -114,7 +206,7 @@ func (r *Runner) runAsShell(args []string, cwd string, env []string, stdin io.Re
 		commandStr = string(b)
 	}
 
-	return r.ExecuteCommandString(commandStr, cwd, env, stdout, stderr)
+	return r.executeWithDirectives(commandStr, parsed.shellDirectives, args, parsed.hasCmd, cwd, env, stdout, stderr)
 }
 
 func (r *Runner) runShimTool(tool string, args []string, cwd string, env []string, _ io.Reader, stdout, stderr io.Writer) int {
@@ -143,6 +235,10 @@ func (r *Runner) runShimTool(tool string, args []string, cwd string, env []strin
 }
 
 func (r *Runner) ExecuteCommandString(commandStr, cwd string, env []string, stdout, stderr io.Writer) int {
+	return r.executeWithDirectives(commandStr, nil, nil, false, cwd, env, stdout, stderr)
+}
+
+func (r *Runner) executeWithDirectives(commandStr string, directives []string, origArgs []string, fromArgs bool, cwd string, env []string, stdout, stderr io.Writer) int {
 	trimmed := strings.TrimSpace(commandStr)
 	if trimmed == "" {
 		return 0
@@ -168,12 +264,33 @@ func (r *Runner) ExecuteCommandString(commandStr, cwd string, env []string, stdo
 	shouldPush := insideWorkspace || strings.Contains(trimmed, r.WorkspaceMount) || leadingToolchainNeedsPushDown(trimmed)
 
 	if !shouldPush {
-		return r.execLocalBash([]string{"-c", commandStr}, cwd, env, strings.NewReader(""), stdout, stderr)
+		if fromArgs && len(origArgs) > 0 {
+			return r.execLocalBash(origArgs, cwd, env, strings.NewReader(""), stdout, stderr)
+		}
+		localCmd := commandStr
+		if len(directives) > 0 {
+			localCmd = strings.Join(append(append([]string{}, directives...), commandStr), "\n")
+		}
+		return r.execLocalBash([]string{"-c", localCmd}, cwd, env, strings.NewReader(""), stdout, stderr)
 	}
 	if !insideWorkspace {
 		vCwd = "/"
 	}
-	return r.execRemote(commandStr, nil, vCwd, env, stdout, stderr)
+
+	remoteCmd := commandStr
+	if len(directives) > 0 && (hasComplexShellSyntax(trimmed) || hasNonErrexitDirective(directives)) {
+		remoteCmd = strings.Join(append(append([]string{}, directives...), commandStr), "\n")
+	}
+	return r.execRemote(remoteCmd, nil, vCwd, env, stdout, stderr)
+}
+
+func hasNonErrexitDirective(directives []string) bool {
+	for _, d := range directives {
+		if d != "set -e" {
+			return true
+		}
+	}
+	return false
 }
 
 func isSystemVirtTool(exe string) bool {

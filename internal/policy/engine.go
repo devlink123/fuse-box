@@ -84,7 +84,7 @@ func DefaultConfig() Config {
 			{Name: "cargo", Executable: "cargo"},
 			{Name: "npm", Executable: "npm"},
 			{Name: "pnpm", Executable: "pnpm"},
-			{Name: "node", Executable: "node", DeniedFlags: []string{"-e", "--eval"}},
+			{Name: "node", Executable: "node", DeniedFlags: []string{"-e", "--eval", "-p", "--print"}},
 			{Name: "python", Executable: "python", DeniedFlags: []string{"-c"}},
 			{Name: "python3", Executable: "python3", DeniedFlags: []string{"-c"}},
 			{Name: "pytest", Executable: "pytest"},
@@ -222,10 +222,14 @@ func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv 
 	}
 
 	hasMeta := containsShellMetachars(trimmed)
-	exeBase := strings.ToLower(strings.TrimSuffix(filepath.Base(tokens[0]), ".exe"))
+	cmdTokens := stripLeadingEnvAndWrappers(tokens)
+	if len(cmdTokens) == 0 {
+		cmdTokens = tokens
+	}
+	exeBase := strings.ToLower(strings.TrimSuffix(filepath.Base(cmdTokens[0]), ".exe"))
 
 	// Built-in irreversible hardware / destructive safety detection even in non-strict mode.
-	if isIrreversibleHardwareCmd(exeBase, tokens[1:], trimmed) {
+	if isIrreversibleHardwareCmd(exeBase, cmdTokens[1:], trimmed) {
 		if err := e.requireApproval(ctx, sessionID, "hardware_flash_or_reset", trimmed); err != nil {
 			return "", err
 		}
@@ -242,7 +246,7 @@ func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv 
 	}
 
 	if matchedTpl != nil {
-		if err := validateAgainstTemplate(matchedTpl, tokens[1:]); err != nil {
+		if err := validateAgainstTemplate(matchedTpl, cmdTokens[1:]); err != nil {
 			return "", err
 		}
 		if matchedTpl.RequireApproval {
@@ -320,10 +324,101 @@ func (e *Engine) findTemplate(exeBase string) *CommandTemplate {
 	return nil
 }
 
+func isEnvAssignmentToken(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+				return false
+			}
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func stripLeadingEnvAndWrappers(tokens []string) []string {
+	cur := tokens
+	for len(cur) > 0 {
+		if isEnvAssignmentToken(cur[0]) {
+			cur = cur[1:]
+			continue
+		}
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(cur[0]), ".exe"))
+		if base == "env" {
+			cur = cur[1:]
+			for len(cur) > 0 {
+				t := cur[0]
+				if t == "--" {
+					cur = cur[1:]
+					break
+				}
+				if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" || t == "-S" || t == "--split-string" {
+					if len(cur) >= 2 {
+						cur = cur[2:]
+						continue
+					}
+					return nil
+				}
+				if strings.HasPrefix(t, "-") || isEnvAssignmentToken(t) {
+					cur = cur[1:]
+					continue
+				}
+				break
+			}
+			continue
+		}
+		break
+	}
+	return cur
+}
+
+func matchesDeniedFlag(arg, denied string) bool {
+	if arg == denied {
+		return true
+	}
+	if strings.HasPrefix(denied, "--") {
+		return strings.HasPrefix(arg, denied+"=")
+	}
+	// Single-dash short flag (e.g. "-e", "-p", "-c"): match attached value ("-p1+1")
+	// and combined short-option clusters ("-pe", "-uc") while ignoring "--long" options
+	// and options whose attached value consumes the rest of the token ("-mcompileall").
+	if len(denied) == 2 && denied[0] == '-' && denied[1] != '-' {
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' {
+			target := denied[1]
+			cluster := arg[1:]
+			for i := 0; i < len(cluster); i++ {
+				ch := cluster[i]
+				if ch == target {
+					return true
+				}
+				switch ch {
+				case 'm', 'W', 'X', 'r', 'C', 'o':
+					return false
+				}
+				if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) {
+					return false
+				}
+			}
+		}
+	}
+	return false
+}
+
 func validateAgainstTemplate(tpl *CommandTemplate, args []string) error {
 	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
 		for _, denied := range tpl.DeniedFlags {
-			if arg == denied || strings.HasPrefix(arg, denied+"=") {
+			if matchesDeniedFlag(arg, denied) {
 				return protocol.NewErrnoError(protocol.ErrnoACCES, fmt.Sprintf("argument %q is forbidden for %q", arg, tpl.Executable))
 			}
 		}
