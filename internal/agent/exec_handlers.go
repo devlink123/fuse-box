@@ -94,25 +94,36 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		}
 	}
 
+	sanitizedCmd := a.cfg.Mapper.SanitizeHostPaths(req.Command)
+	var sanitizedArgv []string
+	if len(req.Argv) > 0 {
+		sanitizedArgv = make([]string, len(req.Argv))
+		for i, arg := range req.Argv {
+			sanitizedArgv[i] = a.cfg.Mapper.SanitizeHostPaths(arg)
+		}
+	}
+
 	cwdArg := req.Cwd
 	if cwdArg == "" {
 		cwdArg = "/"
 	}
 	normCwd, hostCwd, err := a.cfg.Mapper.ToHost(cwdArg)
 	if err != nil {
-		a.recordAudit(sess.id, "exec", "exec.start", cwdArg, req.Command, err, time.Since(start))
+		a.recordAudit(sess.id, "exec", "exec.start", cwdArg, sanitizedCmd, err, time.Since(start))
 		return nil, err
 	}
 
-	rewrittenCmd, err := a.cfg.Policy.CheckExec(ctx, sess.id, req.Command, req.Argv, normCwd)
+	rewrittenCmd, err := a.cfg.Policy.CheckExec(ctx, sess.id, sanitizedCmd, sanitizedArgv, normCwd)
 	if err != nil {
-		a.recordAudit(sess.id, "exec", "exec.start", normCwd, req.Command, err, time.Since(start))
+		a.recordAudit(sess.id, "exec", "exec.start", normCwd, sanitizedCmd, err, time.Since(start))
 		return nil, err
 	}
 	if rewrittenCmd == "" {
-		rewrittenCmd = req.Command
+		rewrittenCmd = sanitizedCmd
+	} else {
+		rewrittenCmd = a.cfg.Mapper.SanitizeHostPaths(rewrittenCmd)
 	}
-	execCmdStr, execArgv := a.translateGuestWorkspaceRefs(rewrittenCmd, req.Argv)
+	execCmdStr, execArgv := a.translateGuestWorkspaceRefs(rewrittenCmd, sanitizedArgv)
 
 	cmd := buildShellCommand(req.Shell, execCmdStr, execArgv)
 	cmd.Dir = hostCwd
@@ -210,7 +221,7 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 			_ = peer.Notify(context.Background(), sess.id, protocol.MethodExecExit, protocol.ExecExitNotification{
 				ExecID:     execID,
 				ExitCode:   code,
-				Error:      a.cfg.Auditor.ScrubString(errStr),
+				Error:      a.cfg.Auditor.ScrubString(a.cfg.Mapper.SanitizeHostPaths(errStr)),
 				Cwd:        normCwd,
 				DurationMs: dur.Milliseconds(),
 			})

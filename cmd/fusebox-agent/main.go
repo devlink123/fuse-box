@@ -58,6 +58,15 @@ func main() {
 		}
 		polCfg = loaded
 	}
+	if polCfg.HostRoot == "" {
+		polCfg.HostRoot = mapper.HostRoot()
+	}
+	if polCfg.WorkspacePrefix == "" {
+		polCfg.WorkspacePrefix = mapper.WorkspacePrefix()
+	}
+	if !mapper.CaseSensitive() || mapper.WindowsSemantics() {
+		polCfg.CaseInsensitivePaths = true
+	}
 	polEngine := policy.NewEngine(polCfg, nil)
 
 	var auditor agent.AuditRecorder

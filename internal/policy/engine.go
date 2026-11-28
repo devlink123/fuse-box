@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/devlink123/fuse-box/internal/pathmap"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"gopkg.in/yaml.v3"
 )
@@ -49,14 +50,19 @@ type PluginHooks struct {
 type Config struct {
 	// StrictTemplates requires every executed command to match AllowedTemplates.
 	// When false, workspace commands are allowed unless blocked by DeniedFlags/RequireApproval.
-	StrictTemplates    bool              `yaml:"strict_templates" json:"strict_templates"`
-	RequireDeleteAppr  bool              `yaml:"require_delete_approval" json:"require_delete_approval"`
-	PathRules          []PathRule        `yaml:"path_rules" json:"path_rules"`
-	AllowedTemplates   []CommandTemplate `yaml:"allowed_templates" json:"allowed_templates"`
-	AllowedEnvVars     []string          `yaml:"allowed_env_vars" json:"allowed_env_vars"`
-	AllowedPorts       []int             `yaml:"allowed_ports" json:"allowed_ports"`
-	AllowAllLocalPorts bool              `yaml:"allow_all_local_ports" json:"allow_all_local_ports"`
-	Hooks              PluginHooks       `yaml:"hooks" json:"hooks"`
+	// Optional HostRoot / WorkspacePrefix used to normalize literal host-root paths out of
+	// Path, Cwd, and RawCommand before policy evaluation, hooks, and audit logging.
+	HostRoot             string            `yaml:"host_root,omitempty" json:"host_root,omitempty"`
+	WorkspacePrefix      string            `yaml:"workspace_prefix,omitempty" json:"workspace_prefix,omitempty"`
+	CaseInsensitivePaths bool              `yaml:"case_insensitive_paths,omitempty" json:"case_insensitive_paths,omitempty"`
+	StrictTemplates      bool              `yaml:"strict_templates" json:"strict_templates"`
+	RequireDeleteAppr    bool              `yaml:"require_delete_approval" json:"require_delete_approval"`
+	PathRules            []PathRule        `yaml:"path_rules" json:"path_rules"`
+	AllowedTemplates     []CommandTemplate `yaml:"allowed_templates" json:"allowed_templates"`
+	AllowedEnvVars       []string          `yaml:"allowed_env_vars" json:"allowed_env_vars"`
+	AllowedPorts         []int             `yaml:"allowed_ports" json:"allowed_ports"`
+	AllowAllLocalPorts   bool              `yaml:"allow_all_local_ports" json:"allow_all_local_ports"`
+	Hooks                PluginHooks       `yaml:"hooks" json:"hooks"`
 }
 
 // ApprovalFunc optionally prompts a human operator or approval channel for irreversible operations (e.g. Flash erase/program).
@@ -129,12 +135,36 @@ func NewEngine(cfg Config, approver ApprovalFunc) *Engine {
 	if cfg.Hooks.TimeoutMillis <= 0 {
 		cfg.Hooks.TimeoutMillis = 3000
 	}
+	if strings.TrimSpace(cfg.WorkspacePrefix) == "" {
+		cfg.WorkspacePrefix = "/workspace"
+	}
 	return &Engine{
 		cfg:        cfg,
 		allowedEnv: envMap,
 		ports:      portMap,
 		approver:   approver,
 	}
+}
+
+// NormalizeHostPaths rewrites literal HostRoot references (POSIX or Windows separators/casing)
+// to WorkspacePrefix so policy hooks, approval prompts, and audit Command/Path/Cwd columns do not leak host paths.
+func (e *Engine) NormalizeHostPaths(raw string) string {
+	if raw == "" || strings.TrimSpace(e.cfg.HostRoot) == "" {
+		return raw
+	}
+	return pathmap.ReplaceHostRootWithWorkspace(raw, e.cfg.HostRoot, e.cfg.WorkspacePrefix, e.cfg.CaseInsensitivePaths)
+}
+
+func (e *Engine) normalizeVirtualForPolicy(vpath string) string {
+	norm := e.NormalizeHostPaths(vpath)
+	ws := path.Clean("/" + strings.TrimPrefix(e.cfg.WorkspacePrefix, "/"))
+	if norm == ws {
+		return "/"
+	}
+	if strings.HasPrefix(norm, ws+"/") {
+		return strings.TrimPrefix(norm, ws)
+	}
+	return norm
 }
 
 func (e *Engine) resolvePathAccess(vpath string) AccessLevel {
@@ -156,6 +186,7 @@ func (e *Engine) resolvePathAccess(vpath string) AccessLevel {
 }
 
 func (e *Engine) CheckRead(ctx context.Context, sessionID, vpath string) error {
+	vpath = e.normalizeVirtualForPolicy(vpath)
 	acc := e.resolvePathAccess(vpath)
 	if acc == AccessDeny {
 		return protocol.NewErrnoError(protocol.ErrnoACCES, fmt.Sprintf("read denied by policy for %s", vpath))
@@ -173,6 +204,7 @@ func (e *Engine) CheckRead(ctx context.Context, sessionID, vpath string) error {
 }
 
 func (e *Engine) CheckWrite(ctx context.Context, sessionID, vpath string, size int64) error {
+	vpath = e.normalizeVirtualForPolicy(vpath)
 	acc := e.resolvePathAccess(vpath)
 	if acc != AccessRW {
 		return protocol.NewErrnoError(protocol.ErrnoACCES, fmt.Sprintf("write denied by policy (%s) for %s", acc, vpath))
@@ -191,6 +223,7 @@ func (e *Engine) CheckWrite(ctx context.Context, sessionID, vpath string, size i
 }
 
 func (e *Engine) CheckDelete(ctx context.Context, sessionID, vpath string) error {
+	vpath = e.normalizeVirtualForPolicy(vpath)
 	acc := e.resolvePathAccess(vpath)
 	if acc != AccessRW {
 		return protocol.NewErrnoError(protocol.ErrnoACCES, fmt.Sprintf("delete denied by policy (%s) for %s", acc, vpath))
@@ -203,13 +236,25 @@ func (e *Engine) CheckDelete(ctx context.Context, sessionID, vpath string) error
 	return nil
 }
 
+func executableBaseName(tok string) string {
+	norm := strings.ReplaceAll(tok, `\`, `/`)
+	return strings.ToLower(strings.TrimSuffix(path.Base(norm), ".exe"))
+}
+
 func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv []string, cwd string) (string, error) {
-	trimmed := strings.TrimSpace(command)
-	if trimmed == "" && len(argv) == 0 {
+	trimmed := e.NormalizeHostPaths(strings.TrimSpace(command))
+	cwd = e.NormalizeHostPaths(cwd)
+	var tokens []string
+	if len(argv) > 0 {
+		tokens = make([]string, len(argv))
+		for i, a := range argv {
+			tokens[i] = e.NormalizeHostPaths(a)
+		}
+	}
+	if trimmed == "" && len(tokens) == 0 {
 		return "", protocol.NewErrnoError(protocol.ErrnoINVAL, "empty command")
 	}
 
-	tokens := argv
 	if len(tokens) == 0 {
 		var parseErr error
 		tokens, parseErr = splitShellWords(trimmed)
@@ -226,7 +271,7 @@ func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv 
 	if len(cmdTokens) == 0 {
 		cmdTokens = tokens
 	}
-	exeBase := strings.ToLower(strings.TrimSuffix(filepath.Base(cmdTokens[0]), ".exe"))
+	exeBase := executableBaseName(cmdTokens[0])
 
 	// Built-in irreversible hardware / destructive safety detection even in non-strict mode.
 	if isIrreversibleHardwareCmd(exeBase, cmdTokens[1:], trimmed) {
@@ -255,7 +300,7 @@ func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv 
 			}
 		}
 		if matchedTpl.RewriteTo != "" {
-			trimmed = matchedTpl.RewriteTo
+			trimmed = e.NormalizeHostPaths(matchedTpl.RewriteTo)
 		}
 	}
 
@@ -271,7 +316,7 @@ func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv 
 			return "", err
 		}
 		if out.RewriteCommand != "" {
-			trimmed = out.RewriteCommand
+			trimmed = e.NormalizeHostPaths(out.RewriteCommand)
 		}
 	}
 
@@ -316,7 +361,7 @@ func (e *Engine) IsPortAllowed(host string, port int) bool {
 func (e *Engine) findTemplate(exeBase string) *CommandTemplate {
 	for i := range e.cfg.AllowedTemplates {
 		tpl := &e.cfg.AllowedTemplates[i]
-		tplExe := strings.ToLower(strings.TrimSuffix(filepath.Base(tpl.Executable), ".exe"))
+		tplExe := executableBaseName(tpl.Executable)
 		if tplExe == exeBase {
 			return tpl
 		}
@@ -351,7 +396,7 @@ func stripLeadingEnvAndWrappers(tokens []string) []string {
 			cur = cur[1:]
 			continue
 		}
-		base := strings.ToLower(strings.TrimSuffix(filepath.Base(cur[0]), ".exe"))
+		base := executableBaseName(cur[0])
 		if base == "env" {
 			cur = cur[1:]
 			for len(cur) > 0 {

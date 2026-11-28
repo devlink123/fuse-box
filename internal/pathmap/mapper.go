@@ -122,11 +122,11 @@ func DefaultHostConfig(hostRoot string) Config {
 	}
 }
 
-func (m *Mapper) WorkspacePrefix() string  { return m.workspacePrefix }
-func (m *Mapper) HostRoot() string         { return m.hostRoot }
-func (m *Mapper) WindowsSemantics() bool   { return m.windowsSemantics }
-func (m *Mapper) CaseSensitive() bool      { return m.caseSensitive }
-func (m *Mapper) IsReadOnly() bool         { return m.readOnly }
+func (m *Mapper) WorkspacePrefix() string { return m.workspacePrefix }
+func (m *Mapper) HostRoot() string        { return m.hostRoot }
+func (m *Mapper) WindowsSemantics() bool  { return m.windowsSemantics }
+func (m *Mapper) CaseSensitive() bool     { return m.caseSensitive }
+func (m *Mapper) IsReadOnly() bool        { return m.readOnly }
 
 // NormalizeVirtual validates and canonicalizes a workspace-relative or /workspace-prefixed guest path to "/..." form.
 func (m *Mapper) NormalizeVirtual(guestPath string) (string, error) {
@@ -507,4 +507,176 @@ func StripWindowsLongPath(p string) string {
 		return `\\` + strings.TrimPrefix(p, `\\?\UNC\`)
 	}
 	return strings.TrimPrefix(p, `\\?\`)
+}
+
+type hostRootVariant struct {
+	prefix       string
+	backslashSep bool
+	escapedSep   bool
+}
+
+func isWindowsDriveOrUNC(p string) bool {
+	if len(p) >= 3 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' && (p[2] == '\\' || p[2] == '/') {
+		return true
+	}
+	return strings.HasPrefix(p, `\\`)
+}
+
+func isHostRootBoundaryChar(ch byte) bool {
+	switch ch {
+	case '/', '\\', ' ', '\t', '\n', '\r', '"', '\'', ';', ',', '=', '|', '&', '(', ')', '[', ']', '{', '}', '<', '>', '`', ':':
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellPathStopChar(ch byte) bool {
+	switch ch {
+	case ' ', '\t', '\n', '\r', '"', '\'', ';', '|', '&', '(', ')', '<', '>', '`':
+		return true
+	default:
+		return false
+	}
+}
+
+// ReplaceHostRootWithWorkspace rewrites literal occurrences of hostRoot inside a command string,
+// path, or error message to workspacePrefix (default "/workspace"), handling POSIX paths,
+// Windows drive/UNC/extended-length (\\?\) paths, forward/backslash/escaped separators, and case folding.
+func ReplaceHostRootWithWorkspace(text, hostRoot, workspacePrefix string, caseInsensitive bool) string {
+	if text == "" || strings.TrimSpace(hostRoot) == "" {
+		return text
+	}
+	ws := strings.TrimSpace(workspacePrefix)
+	if ws == "" {
+		ws = "/workspace"
+	}
+	ws = path.Clean("/" + strings.TrimPrefix(ws, "/"))
+
+	cleanRoot := StripWindowsLongPath(strings.TrimSpace(hostRoot))
+	isWinRoot := isWindowsDriveOrUNC(cleanRoot)
+	if isWinRoot {
+		caseInsensitive = true
+		cleanRoot = strings.TrimRight(cleanRoot, `/\`)
+		// Do not rewrite bare drive root like "C:".
+		if len(cleanRoot) <= 2 {
+			return text
+		}
+	} else {
+		cleanRoot = strings.TrimRight(filepath.ToSlash(cleanRoot), "/")
+		if cleanRoot == "" {
+			return text
+		}
+	}
+
+	if (!caseInsensitive && cleanRoot == ws) || (caseInsensitive && strings.EqualFold(cleanRoot, ws)) {
+		return text
+	}
+
+	var variants []hostRootVariant
+	if isWinRoot {
+		slashRoot := strings.ReplaceAll(cleanRoot, `\`, `/`)
+		backRoot := strings.ReplaceAll(cleanRoot, `/`, `\`)
+		escBackRoot := strings.ReplaceAll(backRoot, `\`, `\\`)
+
+		if strings.HasPrefix(backRoot, `\\`) {
+			uncTail := strings.TrimPrefix(backRoot, `\\`)
+			escUNCTail := strings.ReplaceAll(uncTail, `\`, `\\`)
+			variants = append(variants,
+				hostRootVariant{prefix: `\\\\?\\UNC\\` + escUNCTail, backslashSep: true, escapedSep: true},
+				hostRootVariant{prefix: `\\?\UNC\` + uncTail, backslashSep: true},
+			)
+		} else {
+			variants = append(variants,
+				hostRootVariant{prefix: `\\\\?\\` + escBackRoot, backslashSep: true, escapedSep: true},
+				hostRootVariant{prefix: `\\?\` + backRoot, backslashSep: true},
+			)
+		}
+		variants = append(variants,
+			hostRootVariant{prefix: escBackRoot, backslashSep: true, escapedSep: true},
+			hostRootVariant{prefix: backRoot, backslashSep: true},
+			hostRootVariant{prefix: slashRoot},
+		)
+		if len(slashRoot) >= 3 && slashRoot[1] == ':' && slashRoot[2] == '/' {
+			msysRoot := "/" + strings.ToLower(slashRoot[:1]) + slashRoot[2:]
+			variants = append(variants, hostRootVariant{prefix: msysRoot})
+		}
+	} else {
+		variants = append(variants, hostRootVariant{prefix: cleanRoot})
+	}
+
+	var out strings.Builder
+	out.Grow(len(text))
+	i := 0
+	for i < len(text) {
+		matched := false
+		for _, v := range variants {
+			plen := len(v.prefix)
+			if plen == 0 || i+plen > len(text) {
+				continue
+			}
+			seg := text[i : i+plen]
+			var eq bool
+			if caseInsensitive {
+				eq = strings.EqualFold(seg, v.prefix)
+			} else {
+				eq = seg == v.prefix
+			}
+			if !eq {
+				continue
+			}
+
+			afterIdx := i + plen
+			if afterIdx < len(text) && !isHostRootBoundaryChar(text[afterIdx]) {
+				continue
+			}
+
+			out.WriteString(ws)
+			i = afterIdx
+
+			// If followed by path separators, normalize relative subpath separators to '/'.
+			if i < len(text) && (text[i] == '/' || (v.backslashSep && text[i] == '\\')) {
+				end := i
+				for end < len(text) && !isShellPathStopChar(text[end]) {
+					if !v.backslashSep && text[end] == ':' {
+						break
+					}
+					end++
+				}
+				sub := text[i:end]
+				if v.escapedSep {
+					sub = strings.ReplaceAll(sub, `\\`, `/`)
+				}
+				if v.backslashSep {
+					sub = strings.ReplaceAll(sub, `\`, `/`)
+				}
+				for strings.Contains(sub, "//") {
+					sub = strings.ReplaceAll(sub, "//", "/")
+				}
+				out.WriteString(sub)
+				i = end
+			}
+			matched = true
+			break
+		}
+		if !matched {
+			out.WriteByte(text[i])
+			i++
+		}
+	}
+	return out.String()
+}
+
+// SanitizeHostPaths rewrites any literal HostRoot (and symlink-resolved HostRoot) references
+// in commands, paths, or error strings to WorkspacePrefix so audit logs never leak host paths.
+func (m *Mapper) SanitizeHostPaths(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	ci := !m.caseSensitive || m.windowsSemantics
+	out := ReplaceHostRootWithWorkspace(raw, m.hostRoot, m.workspacePrefix, ci)
+	if m.hostRootEval != "" && m.hostRootEval != m.hostRoot {
+		out = ReplaceHostRootWithWorkspace(out, m.hostRootEval, m.workspacePrefix, ci)
+	}
+	return out
 }

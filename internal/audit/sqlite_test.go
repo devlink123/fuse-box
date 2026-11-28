@@ -2,12 +2,19 @@ package audit
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/devlink123/fuse-box/internal/agent"
+	"github.com/devlink123/fuse-box/internal/pathmap"
+	"github.com/devlink123/fuse-box/internal/policy"
+	"github.com/devlink123/fuse-box/internal/protocol"
+	"github.com/devlink123/fuse-box/internal/transport"
 )
 
 func TestSQLiteAuditSecretScrubbingAndDuckDBExport(t *testing.T) {
@@ -73,5 +80,115 @@ func TestSQLiteAuditSecretScrubbingAndDuckDBExport(t *testing.T) {
 	sqlScript := DuckDBAnalyticsSQL("/tmp/audit.jsonl")
 	if !strings.Contains(sqlScript, "read_json_auto('/tmp/audit.jsonl')") {
 		t.Fatalf("unexpected DuckDB SQL: %s", sqlScript)
+	}
+}
+
+func TestAgentAuditNormalizesLiteralHostRootInCommandColumn(t *testing.T) {
+	hostRoot := filepath.Join(t.TempDir(), "HostSecretProjectRoot")
+	if err := os.MkdirAll(filepath.Join(hostRoot, "src"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostRoot, "src", "info.txt"), []byte("ok\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	mapper, err := pathmap.NewMapper(pathmap.Config{
+		WorkspacePrefix:  "/workspace",
+		HostRoot:         hostRoot,
+		WindowsSemantics: true,
+		CaseSensitive:    false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	polCfg := policy.DefaultConfig()
+	polCfg.HostRoot = mapper.HostRoot()
+	polCfg.WorkspacePrefix = mapper.WorkspacePrefix()
+	polCfg.CaseInsensitivePaths = true
+	polEngine := policy.NewEngine(polCfg, nil)
+
+	logger, err := Open(filepath.Join(t.TempDir(), "host_norm_audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	ag, err := agent.New(agent.Config{
+		ListenAddr: "127.0.0.1:0",
+		AuthToken:  "norm-tok",
+		Mapper:     mapper,
+		Policy:     polEngine,
+		Auditor:    logger,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := ag.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	exitCh := make(chan protocol.ExecExitNotification, 4)
+	client := transport.NewClient(transport.ClientConfig{
+		URL:       "ws://" + addr + protocol.TunnelPath,
+		AuthToken: "norm-tok",
+		NotificationHandler: func(env *protocol.Envelope) {
+			if env.Method == protocol.MethodExecExit {
+				var ex protocol.ExecExitNotification
+				if json.Unmarshal(env.Params, &ex) == nil {
+					exitCh <- ex
+				}
+			}
+		},
+	})
+	if err := client.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	// 1. Allowed command containing literal mixed-case hostRoot path.
+	mixedCaseRoot := strings.ToLower(hostRoot)
+	var startResp protocol.ExecStartResponse
+	if err := client.Call(context.Background(), "sess-norm", "", protocol.MethodExecStart, protocol.ExecStartRequest{
+		Command: "cat " + mixedCaseRoot + "/src/info.txt",
+		Cwd:     "/",
+	}, &startResp); err != nil {
+		t.Fatalf("exec.start allowed command: %v", err)
+	}
+	select {
+	case <-exitCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for exec.exit")
+	}
+
+	// 2. Policy-denied command containing literal hostRoot path.
+	_ = client.Call(context.Background(), "sess-norm", "", protocol.MethodExecStart, protocol.ExecStartRequest{
+		Command: "node -p " + hostRoot + "/src/info.txt",
+		Cwd:     "/",
+	}, nil)
+
+	rows, err := logger.QueryRecent("sess-norm", 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) < 2 {
+		t.Fatalf("expected >= 2 audit rows, got %d", len(rows))
+	}
+	var sawCatNormalized, sawNodeNormalized bool
+	for _, r := range rows {
+		if strings.Contains(strings.ToLower(r.Command), "hostsecretprojectroot") || strings.Contains(strings.ToLower(r.Error), "hostsecretprojectroot") {
+			t.Fatalf("host root leaked into SQLite audit row: %+v", r)
+		}
+		if r.Command == "cat /workspace/src/info.txt" {
+			sawCatNormalized = true
+		}
+		if r.Command == "node -p /workspace/src/info.txt" && r.Result == "denied" {
+			sawNodeNormalized = true
+		}
+	}
+	if !sawCatNormalized || !sawNodeNormalized {
+		t.Fatalf("expected normalized /workspace commands in audit rows (cat=%v, node=%v): %+v", sawCatNormalized, sawNodeNormalized, rows)
 	}
 }

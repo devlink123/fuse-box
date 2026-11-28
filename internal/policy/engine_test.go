@@ -106,3 +106,78 @@ func TestPolicyThreeLayersAndHardwareApproval(t *testing.T) {
 		t.Fatalf("expected approved openocd program to succeed: %v", err)
 	}
 }
+
+func TestPolicyHostRootNormalizationPOSIXAndWindowsInRawCommand(t *testing.T) {
+	// 1. POSIX host root normalization (and non-matching sibling boundary check).
+	posixCfg := DefaultConfig()
+	posixCfg.StrictTemplates = true
+	posixCfg.HostRoot = "/srv/users/alice/scope-project"
+	posixCfg.WorkspacePrefix = "/workspace"
+	var hookSawCmd, hookSawCwd string
+	posixCfg.Hooks = PluginHooks{
+		OnExec:        `python3 -c 'import sys, json; d=json.load(sys.stdin); assert "/srv/users/alice/scope-project" not in d["command"] and "/srv/users/alice/scope-project" not in d.get("cwd", ""); print(json.dumps({"allow": True}))'`,
+		TimeoutMillis: 2000,
+	}
+	posixEng := NewEngine(posixCfg, nil)
+
+	normCmd, err := posixEng.CheckExec(
+		context.Background(),
+		"s-posix",
+		"pytest /srv/users/alice/scope-project/tests/test_api.py /srv/users/alice/scope-project",
+		nil,
+		"/srv/users/alice/scope-project/tests",
+	)
+	if err != nil {
+		t.Fatalf("POSIX CheckExec failed: %v", err)
+	}
+	wantPosix := "pytest /workspace/tests/test_api.py /workspace"
+	if normCmd != wantPosix {
+		t.Fatalf("POSIX RawCommand normalization mismatch:\ngot:  %q\nwant: %q", normCmd, wantPosix)
+	}
+	_, _ = hookSawCmd, hookSawCwd
+
+	// Sibling prefix (/srv/users/alice/scope-project-other) must not be falsely rewritten to /workspace-other.
+	sibling := posixEng.NormalizeHostPaths("rg foo /srv/users/alice/scope-project-other/file.go")
+	if sibling != "rg foo /srv/users/alice/scope-project-other/file.go" {
+		t.Fatalf("unexpected sibling rewrite: %q", sibling)
+	}
+
+	// 2. Windows host root normalization: backslashes, forward slashes, mixed case, \\?\ long path, escaped \\, and MSYS /d/...
+	winCfg := DefaultConfig()
+	winCfg.StrictTemplates = true
+	winCfg.HostRoot = `D:\Projects\ScopeRepo`
+	winCfg.WorkspacePrefix = "/workspace"
+	winCfg.CaseInsensitivePaths = true
+	winEng := NewEngine(winCfg, nil)
+
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{
+			raw:  `dotnet test "d:\projects\scoperepo\tests\Unit\AppTests.csproj"`,
+			want: `dotnet test "/workspace/tests/Unit/AppTests.csproj"`,
+		},
+		{
+			raw:  `pytest D:/Projects/ScopeRepo/tests/run.py --root=d:/projects/scoperepo`,
+			want: `pytest /workspace/tests/run.py --root=/workspace`,
+		},
+		{
+			raw:  `rg needle \\?\d:\projects\scoperepo\src\main.cs`,
+			want: `rg needle /workspace/src/main.cs`,
+		},
+		{
+			raw:  `git -C /d/projects/scoperepo status`,
+			want: `git -C /workspace status`,
+		},
+	}
+	for _, tc := range cases {
+		got, cErr := winEng.CheckExec(context.Background(), "s-win", tc.raw, nil, `D:\Projects\ScopeRepo`)
+		if cErr != nil {
+			t.Fatalf("Windows CheckExec(%q) failed: %v", tc.raw, cErr)
+		}
+		if got != tc.want {
+			t.Fatalf("Windows RawCommand normalization for %q:\ngot:  %q\nwant: %q", tc.raw, got, tc.want)
+		}
+	}
+}

@@ -450,6 +450,8 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 }
 
 func (a *Agent) recordAudit(sessionID, category, op, vpath, cmd string, err error, dur time.Duration) {
+	vpath = a.cfg.Mapper.SanitizeHostPaths(vpath)
+	cmd = a.cfg.Mapper.SanitizeHostPaths(cmd)
 	res := "ok"
 	errMsg := ""
 	if err != nil {
@@ -459,7 +461,7 @@ func (a *Agent) recordAudit(sessionID, category, op, vpath, cmd string, err erro
 		} else {
 			res = "error"
 		}
-		errMsg = a.cfg.Auditor.ScrubString(err.Error())
+		errMsg = a.cfg.Auditor.ScrubString(a.cfg.Mapper.SanitizeHostPaths(err.Error()))
 	}
 	a.cfg.Auditor.Record(AuditEvent{
 		Timestamp:  time.Now(),
