@@ -229,7 +229,10 @@ func (e *Engine) CheckDelete(ctx context.Context, sessionID, vpath string) error
 		return protocol.NewErrnoError(protocol.ErrnoACCES, fmt.Sprintf("delete denied by policy (%s) for %s", acc, vpath))
 	}
 	if e.cfg.RequireDeleteAppr {
-		if err := e.requireApproval(ctx, sessionID, "delete", vpath); err != nil {
+		// Show operators the workspace-qualified path (never a host path).
+		display := path.Join("/", e.cfg.WorkspacePrefix, vpath)
+		actx := WithApprovalInfo(ctx, ApprovalInfo{Command: display, Cwd: path.Join("/", e.cfg.WorkspacePrefix)})
+		if err := e.requireApproval(actx, sessionID, "delete", display); err != nil {
 			return err
 		}
 	}
@@ -273,11 +276,16 @@ func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv 
 	}
 	exeBase := executableBaseName(cmdTokens[0])
 
+	// Approval context carries already-normalized (host-path free) command/argv/cwd.
+	approvalCtx := WithApprovalInfo(ctx, ApprovalInfo{Command: trimmed, Argv: tokens, Cwd: cwd})
+	alreadyApproved := false
+
 	// Built-in irreversible hardware / destructive safety detection even in non-strict mode.
 	if isIrreversibleHardwareCmd(exeBase, cmdTokens[1:], trimmed) {
-		if err := e.requireApproval(ctx, sessionID, "hardware_flash_or_reset", trimmed); err != nil {
+		if err := e.requireApproval(approvalCtx, sessionID, "hardware_flash_or_reset", trimmed); err != nil {
 			return "", err
 		}
+		alreadyApproved = true
 	}
 
 	matchedTpl := e.findTemplate(exeBase)
@@ -294,8 +302,9 @@ func (e *Engine) CheckExec(ctx context.Context, sessionID, command string, argv 
 		if err := validateAgainstTemplate(matchedTpl, cmdTokens[1:]); err != nil {
 			return "", err
 		}
-		if matchedTpl.RequireApproval {
-			if err := e.requireApproval(ctx, sessionID, "template:"+matchedTpl.Name, trimmed); err != nil {
+		// A human who just approved this exact command as a hardware flash is not prompted twice.
+		if matchedTpl.RequireApproval && !alreadyApproved {
+			if err := e.requireApproval(approvalCtx, sessionID, "template:"+matchedTpl.Name, trimmed); err != nil {
 				return "", err
 			}
 		}
@@ -501,6 +510,21 @@ func isIrreversibleHardwareCmd(exeBase string, _ []string, raw string) bool {
 }
 
 func (e *Engine) requireApproval(ctx context.Context, sessionID, kind, detail string) error {
+	// Defense in depth: callers already normalize, but never let a literal host root
+	// reach an approval channel (terminal, desktop dialog, webhook).
+	detail = e.NormalizeHostPaths(detail)
+	if info, ok := ApprovalInfoFromContext(ctx); ok {
+		info.Command = e.NormalizeHostPaths(info.Command)
+		info.Cwd = e.NormalizeHostPaths(info.Cwd)
+		if len(info.Argv) > 0 {
+			argv := make([]string, len(info.Argv))
+			for i, a := range info.Argv {
+				argv[i] = e.NormalizeHostPaths(a)
+			}
+			info.Argv = argv
+		}
+		ctx = WithApprovalInfo(ctx, info)
+	}
 	if e.approver == nil {
 		return protocol.NewErrnoError(
 			protocol.ErrnoPERM,

@@ -36,6 +36,16 @@ func main() {
 	readOnly := fs.Bool("read-only", false, "Serve workspace in read-only mode")
 	filterSys := fs.Bool("filter-system-files", true, "Hide desktop.ini and Thumbs.db from directory listings")
 	simRTT := fs.Duration("simulated-rtt", 0, "Artificial round-trip latency for relay testing (e.g. 100ms)")
+	var af approvalFlags
+	fs.StringVar(&af.Mode, "approval-mode", "auto",
+		"Approval channel for RequireApproval operations (hardware flash, delete): deny|tty|webhook|desktop|command|auto. "+
+			"auto = webhook (if URL set) > --approval-command (if set) > interactive terminal (only if stdin is a TTY) > deny; "+
+			"non-interactive invocations never block and deny")
+	fs.DurationVar(&af.Timeout, "approval-timeout", policy.DefaultApprovalTimeout, "Per-prompt approval timeout; expiry denies")
+	fs.StringVar(&af.WebhookURL, "approval-webhook-url", "", "HTTP(S) endpoint receiving approval requests (env FUSEBOX_APPROVAL_WEBHOOK_URL)")
+	fs.StringVar(&af.WebhookToken, "approval-webhook-token", "", "Bearer token sent to the approval webhook (env FUSEBOX_APPROVAL_WEBHOOK_TOKEN)")
+	fs.StringVar(&af.WebhookSecret, "approval-webhook-secret", "", "HMAC-SHA256 secret for the X-Fusebox-Signature header (env FUSEBOX_APPROVAL_WEBHOOK_SECRET)")
+	fs.StringVar(&af.Command, "approval-command", "", "Custom approval helper executable (JSON on stdin + FUSEBOX_APPROVAL_* env; exit 0 = approve); never run via a shell")
 	_ = fs.Parse(args)
 
 	pmCfg := pathmap.DefaultHostConfig(*root)
@@ -67,7 +77,9 @@ func main() {
 	if !mapper.CaseSensitive() || mapper.WindowsSemantics() {
 		polCfg.CaseInsensitivePaths = true
 	}
-	polEngine := policy.NewEngine(polCfg, nil)
+	approver := setupApprover(af, mapper)
+	defer approver.Close()
+	polEngine := policy.NewEngine(polCfg, approver.Func())
 
 	var auditor agent.AuditRecorder
 	var sqliteLogger *audit.Logger

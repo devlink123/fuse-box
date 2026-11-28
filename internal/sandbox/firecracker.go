@@ -18,22 +18,32 @@ import (
 )
 
 const (
-	fcJailKernelName  = "vmlinux"
-	fcJailRootfsName  = "rootfs.ext4"
-	fcJailScratchName = "scratch.ext4"
-	fcJailConfigName  = "firecracker-config.json"
-	fcJailAPISockName = "firecracker.sock"
-	fcJailVsockName   = "fc.vsock"
-	fcGuestExecPort   = 5000
-	fcScratchSizeMB   = 256
+	fcJailKernelName   = "vmlinux"
+	fcJailRootfsName   = "rootfs.ext4"
+	fcJailScratchName  = "scratch.ext4"
+	fcJailConfigName   = "firecracker-config.json"
+	fcJailAPISockName  = "firecracker.sock"
+	fcJailVsockName    = "fc.vsock"
+	fcJailVirtiofsName = "virtiofs.sock"
+	fcGuestExecPort    = 5000
+	fcScratchSizeMB    = 256
 )
+
+// FCNetworkInterface matches Firecracker's network-interfaces entry schema.
+// Fuse-box intentionally leaves NetworkInterfaces empty to enforce zero guest NICs.
+type FCNetworkInterface struct {
+	IfaceID     string `json:"iface_id"`
+	HostDevName string `json:"host_dev_name"`
+	GuestMAC    string `json:"guest_mac,omitempty"`
+}
 
 // FirecrackerVMConfig matches Firecracker's JSON configuration schema.
 type FirecrackerVMConfig struct {
-	BootSource    FCBootSource    `json:"boot-source"`
-	Drives        []FCDrive       `json:"drives"`
-	MachineConfig FCMachineConfig `json:"machine-config"`
-	Vsock         *FCVsock        `json:"vsock,omitempty"`
+	BootSource        FCBootSource         `json:"boot-source"`
+	Drives            []FCDrive            `json:"drives"`
+	MachineConfig     FCMachineConfig      `json:"machine-config"`
+	NetworkInterfaces []FCNetworkInterface `json:"network-interfaces,omitempty"`
+	Vsock             *FCVsock             `json:"vsock,omitempty"`
 }
 
 type FCBootSource struct {
@@ -61,7 +71,8 @@ type FCVsock struct {
 
 // FirecrackerLaunch is the jailer command used to start a per-session microVM.
 // Paths in Config are jailed (seen by Firecracker after chroot). Host-visible
-// sockets and the config file live under JailRoot.
+// sockets and the config file live under JailRoot (or ShortDir when UNIX_PATH_MAX
+// requires a short host socket directory).
 type FirecrackerLaunch struct {
 	Bin        string
 	Args       []string
@@ -69,7 +80,9 @@ type FirecrackerLaunch struct {
 	VsockUDS   string
 	ConfigPath string
 	JailRoot   string
+	ShortDir   string
 	Config     FirecrackerVMConfig
+	Virtiofsd  *VirtiofsdLaunch
 }
 
 type firecrackerExecRequest struct {
@@ -126,12 +139,41 @@ func firecrackerExecName(spec SessionSpec) string {
 	return filepath.Base(fcBin)
 }
 
+// firecrackerChrootLayout selects a chroot base directory and jailer ID that keeps
+// host-visible socket paths (<jailRoot>/fc.vsock and <jailRoot>/fc.vsock_5001) strictly
+// below Linux UNIX_PATH_MAX (108 bytes).
+func firecrackerChrootLayout(spec SessionSpec) (chrootBase, jailerID, jailRoot, shortDir string) {
+	execName := firecrackerExecName(spec)
+	jailerID = sanitizeJailerID(spec.SessionID)
+	chrootBase = filepath.Join(spec.SessionStateDir, "jailer")
+	jailRoot = filepath.Join(chrootBase, execName, jailerID, "root")
+
+	vsockUDS := filepath.Join(jailRoot, fcJailVsockName)
+	apiSock := filepath.Join(jailRoot, fcJailAPISockName)
+	if len(vsockUDS) <= maxVsockUDSPathLen && len(apiSock) <= maxUnixSocketPathLen {
+		return chrootBase, jailerID, jailRoot, ""
+	}
+
+	shortDir = filepath.Join(shortSocketRootDir(), "fbx-fc-"+shortPathHash(spec.SessionStateDir, spec.SessionID))
+	chrootBase = shortDir
+	jailRoot = filepath.Join(chrootBase, execName, jailerID, "root")
+	vsockUDS = filepath.Join(jailRoot, fcJailVsockName)
+	apiSock = filepath.Join(jailRoot, fcJailAPISockName)
+	if (len(vsockUDS) > maxVsockUDSPathLen || len(apiSock) > maxUnixSocketPathLen) && len(jailerID) > 20 {
+		jailerID = "fc-" + shortPathHash(jailerID, "id")
+		jailRoot = filepath.Join(chrootBase, execName, jailerID, "root")
+	}
+	return chrootBase, jailerID, jailRoot, shortDir
+}
+
 func firecrackerJailRoot(spec SessionSpec) string {
-	return filepath.Join(spec.SessionStateDir, "jailer", firecrackerExecName(spec), sanitizeJailerID(spec.SessionID), "root")
+	_, _, jailRoot, _ := firecrackerChrootLayout(spec)
+	return jailRoot
 }
 
 // BuildFirecrackerConfig generates a hardened per-session microVM specification
-// (read-only rootfs + ephemeral writable scratch drive) and Jailer argv.
+// (read-only rootfs + ephemeral writable scratch drive, zero guest network interfaces,
+// no host credentials in boot args) and Jailer argv.
 func BuildFirecrackerConfig(spec SessionSpec) (FirecrackerVMConfig, []string) {
 	vcpus := int(spec.Limits.CPUs)
 	if vcpus <= 0 {
@@ -154,10 +196,18 @@ func BuildFirecrackerConfig(spec SessionSpec) (FirecrackerVMConfig, []string) {
 		hn = "fusebox-vm"
 	}
 
+	// Security Invariant #1: never embed FUSEBOX_TOKEN or HostTunnelToken in boot_args.
 	bootArgs := fmt.Sprintf(
 		"ro console=ttyS0 reboot=k panic=1 pci=off init=/sbin/fusebox-guest-init fusebox.session=%s fusebox.workspace=%s fusebox.hostname=%s fusebox.scratch=/dev/vdb",
 		spec.SessionID, ws, hn,
 	)
+	if spec.VirtiofsdBin != "" || spec.WorkspaceHostMount != "" {
+		tag := strings.TrimSpace(spec.VirtioFSTag)
+		if tag == "" {
+			tag = DefaultVirtioFSTag
+		}
+		bootArgs += fmt.Sprintf(" fusebox.virtiofs_tag=%s", tag)
+	}
 
 	vmCfg := FirecrackerVMConfig{
 		BootSource: FCBootSource{
@@ -183,6 +233,7 @@ func BuildFirecrackerConfig(spec SessionSpec) (FirecrackerVMConfig, []string) {
 			MemSizeMib: memMiB,
 			Smt:        false,
 		},
+		NetworkInterfaces: nil, // Explicitly zero guest network interfaces.
 		Vsock: &FCVsock{
 			GuestCID: cid,
 			UdsPath:  jailUnixPath(fcJailVsockName),
@@ -193,12 +244,13 @@ func BuildFirecrackerConfig(spec SessionSpec) (FirecrackerVMConfig, []string) {
 	if fcBin == "" {
 		fcBin = "/usr/bin/firecracker"
 	}
+	chrootBase, jailerID, _, _ := firecrackerChrootLayout(spec)
 	jailerArgs := []string{
-		"--id", sanitizeJailerID(spec.SessionID),
+		"--id", jailerID,
 		"--exec-file", fcBin,
 		"--uid", fmt.Sprintf("%d", os.Getuid()),
 		"--gid", fmt.Sprintf("%d", os.Getgid()),
-		"--chroot-base-dir", filepath.Join(spec.SessionStateDir, "jailer"),
+		"--chroot-base-dir", chrootBase,
 	}
 	return vmCfg, jailerArgs
 }
@@ -232,6 +284,36 @@ func resolveFirecrackerBins(spec SessionSpec) (SessionSpec, error) {
 	return spec, nil
 }
 
+func maybeBuildVirtiofsdLaunch(spec SessionSpec, sockBaseDir string) (*VirtiofsdLaunch, error) {
+	if spec.VirtiofsdBin == "" && spec.WorkspaceHostMount == "" {
+		return nil, nil
+	}
+	sharedDir := spec.WorkspaceHostMount
+	if sharedDir == "" {
+		sharedDir = spec.FUSEMountDir
+	}
+	if sharedDir == "" {
+		return nil, fmt.Errorf("virtiofsd configured without WorkspaceHostMount or FUSEMountDir")
+	}
+	sockPath := spec.VirtioFSSockPath
+	if sockPath == "" {
+		sockPath = filepath.Join(sockBaseDir, fcJailVirtiofsName)
+	}
+	vfsLaunch, err := BuildVirtiofsdLaunch(VirtioFSConfig{
+		Bin:               spec.VirtiofsdBin,
+		SharedDir:         sharedDir,
+		SocketPath:        sockPath,
+		Tag:               spec.VirtioFSTag,
+		Sandbox:           spec.VirtioFSSandbox,
+		Cache:             spec.VirtioFSCache,
+		AnnounceSubmounts: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &vfsLaunch, nil
+}
+
 // BuildFirecrackerLaunch resolves jailer/firecracker binaries and returns the full launch specification.
 func BuildFirecrackerLaunch(spec SessionSpec) (FirecrackerLaunch, error) {
 	if spec.KernelImagePath == "" || spec.RootfsImagePath == "" {
@@ -242,10 +324,22 @@ func BuildFirecrackerLaunch(spec SessionSpec) (FirecrackerLaunch, error) {
 		return FirecrackerLaunch{}, err
 	}
 	vmCfg, jailerArgs := BuildFirecrackerConfig(resolved)
+	// Security Invariant #1: explicitly guarantee zero guest network interfaces.
+	vmCfg.NetworkInterfaces = nil
+
 	if resolved.JailerBin == "" && resolved.AllowUnjailedFirecracker {
 		cfgPath := filepath.Join(resolved.SessionStateDir, fcJailConfigName)
+		vsockPath, shortDir := ResolveShortVsockUDS(resolved.SessionStateDir, resolved.SessionID)
 		apiSock := filepath.Join(resolved.SessionStateDir, fcJailAPISockName)
-		vsockPath := filepath.Join(resolved.SessionStateDir, fcJailVsockName)
+		if shortDir != "" || len(apiSock) > maxUnixSocketPathLen {
+			if shortDir == "" {
+				shortDir = filepath.Join(shortSocketRootDir(), "fbx-fc-"+shortPathHash(resolved.SessionStateDir, resolved.SessionID))
+			}
+			apiSock = filepath.Join(shortDir, "api.sock")
+			if len(vsockPath) > maxVsockUDSPathLen {
+				vsockPath = filepath.Join(shortDir, "v.sock")
+			}
+		}
 		scratchPath := resolved.ScratchImagePath
 		if scratchPath == "" {
 			scratchPath = filepath.Join(resolved.SessionStateDir, fcJailScratchName)
@@ -254,6 +348,13 @@ func BuildFirecrackerLaunch(spec SessionSpec) (FirecrackerLaunch, error) {
 		vmCfg.Drives[0].PathOnHost = resolved.RootfsImagePath
 		vmCfg.Drives[1].PathOnHost = scratchPath
 		vmCfg.Vsock.UdsPath = vsockPath
+
+		sockBase := filepath.Dir(vsockPath)
+		vfsLaunch, err := maybeBuildVirtiofsdLaunch(resolved, sockBase)
+		if err != nil {
+			return FirecrackerLaunch{}, err
+		}
+
 		return FirecrackerLaunch{
 			Bin:        resolved.FirecrackerBin,
 			Args:       []string{"--api-sock", apiSock, "--config-file", cfgPath},
@@ -261,14 +362,22 @@ func BuildFirecrackerLaunch(spec SessionSpec) (FirecrackerLaunch, error) {
 			VsockUDS:   vsockPath,
 			ConfigPath: cfgPath,
 			JailRoot:   resolved.SessionStateDir,
+			ShortDir:   shortDir,
 			Config:     vmCfg,
+			Virtiofsd:  vfsLaunch,
 		}, nil
 	}
 
-	jailRoot := firecrackerJailRoot(resolved)
+	_, _, jailRoot, shortDir := firecrackerChrootLayout(resolved)
 	args := make([]string, 0, len(jailerArgs)+5)
 	args = append(args, jailerArgs...)
 	args = append(args, "--", "--api-sock", jailUnixPath(fcJailAPISockName), "--config-file", jailUnixPath(fcJailConfigName))
+
+	vfsLaunch, err := maybeBuildVirtiofsdLaunch(resolved, jailRoot)
+	if err != nil {
+		return FirecrackerLaunch{}, err
+	}
+
 	return FirecrackerLaunch{
 		Bin:        resolved.JailerBin,
 		Args:       args,
@@ -276,7 +385,9 @@ func BuildFirecrackerLaunch(spec SessionSpec) (FirecrackerLaunch, error) {
 		VsockUDS:   filepath.Join(jailRoot, fcJailVsockName),
 		ConfigPath: filepath.Join(jailRoot, fcJailConfigName),
 		JailRoot:   jailRoot,
+		ShortDir:   shortDir,
 		Config:     vmCfg,
+		Virtiofsd:  vfsLaunch,
 	}, nil
 }
 
@@ -334,6 +445,16 @@ func prepareFirecrackerJail(spec SessionSpec, launch FirecrackerLaunch) error {
 	if err := os.MkdirAll(launch.JailRoot, 0755); err != nil {
 		return err
 	}
+	if launch.ShortDir != "" {
+		if err := os.MkdirAll(launch.ShortDir, 0700); err != nil {
+			return err
+		}
+	}
+	if launch.Virtiofsd != nil {
+		if err := os.MkdirAll(filepath.Dir(launch.Virtiofsd.SocketPath), 0700); err != nil {
+			return err
+		}
+	}
 	if launch.Bin != spec.FirecrackerBin {
 		if err := stageFileIntoChroot(spec.KernelImagePath, filepath.Join(launch.JailRoot, fcJailKernelName)); err != nil {
 			return fmt.Errorf("place kernel in jail: %w", err)
@@ -380,10 +501,70 @@ func (d *FirecrackerDriver) Start(ctx context.Context, spec SessionSpec) (Instan
 	_ = os.Remove(launch.APISock)
 	_ = os.Remove(launch.VsockUDS)
 
+	inst := &firecrackerInstance{
+		id:       spec.SessionID,
+		apiSock:  launch.APISock,
+		vsock:    launch.VsockUDS,
+		shortDir: launch.ShortDir,
+	}
+
+	cleanupOnErr := func() {
+		_ = inst.Close()
+	}
+
+	// Start host-side vsock bridges BEFORE launching Firecracker so guest connections to
+	// CID=2:5001 (<vsock_uds>_5001) and CID=2:5002 (<vsock_uds>_5002) never race boot.
+	if spec.ControlSock != "" {
+		cb, cErr := StartVsockControlBridge(VsockControlBridgeConfig{
+			VsockUDS:        launch.VsockUDS,
+			Port:            spec.VsockControlPort,
+			HostControlSock: spec.ControlSock,
+		})
+		if cErr != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("start firecracker vsock control bridge: %w", cErr)
+		}
+		inst.controlBridge = cb
+	}
+
+	if spec.HostTunnelTarget != "" {
+		tb, tErr := StartVsockTunnelBridge(VsockTunnelBridgeConfig{
+			VsockUDS:    launch.VsockUDS,
+			Port:        spec.VsockTunnelPort,
+			UpstreamURL: spec.HostTunnelTarget,
+			HostToken:   spec.HostTunnelToken,
+		})
+		if tErr != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("start firecracker vsock tunnel bridge: %w", tErr)
+		}
+		inst.tunnelBridge = tb
+	}
+
+	if launch.Virtiofsd != nil {
+		_ = os.Remove(launch.Virtiofsd.SocketPath)
+		vfsCmd := exec.CommandContext(ctx, launch.Virtiofsd.Bin, launch.Virtiofsd.Args...)
+		if vErr := vfsCmd.Start(); vErr != nil {
+			cleanupOnErr()
+			return nil, fmt.Errorf("start virtiofsd: %w", vErr)
+		}
+		inst.virtiofsdCmd = vfsCmd
+		inst.virtiofsdSock = launch.Virtiofsd.SocketPath
+		vfsDeadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(vfsDeadline) {
+			if _, sErr := os.Stat(launch.Virtiofsd.SocketPath); sErr == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+
 	cmd := exec.CommandContext(ctx, launch.Bin, launch.Args...)
 	if err := cmd.Start(); err != nil {
+		cleanupOnErr()
 		return nil, fmt.Errorf("start firecracker jailer: %w", err)
 	}
+	inst.cmd = cmd
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
@@ -393,23 +574,41 @@ func (d *FirecrackerDriver) Start(ctx context.Context, spec SessionSpec) (Instan
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	return &firecrackerInstance{
-		id:      spec.SessionID,
-		cmd:     cmd,
-		apiSock: launch.APISock,
-		vsock:   launch.VsockUDS,
-	}, nil
+	return inst, nil
 }
 
 type firecrackerInstance struct {
-	id      string
-	cmd     *exec.Cmd
-	apiSock string
-	vsock   string
+	id            string
+	cmd           *exec.Cmd
+	virtiofsdCmd  *exec.Cmd
+	virtiofsdSock string
+	apiSock       string
+	vsock         string
+	shortDir      string
+	controlBridge *VsockControlBridge
+	tunnelBridge  *VsockTunnelBridge
 }
 
 func (i *firecrackerInstance) ID() string         { return i.id }
 func (i *firecrackerInstance) DriverName() string { return "firecracker" }
+
+func sanitizeGuestEnv(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		// Security Invariant #1: FUSEBOX_TOKEN must never cross into the Firecracker guest.
+		if strings.EqualFold(k, "FUSEBOX_TOKEN") {
+			continue
+		}
+		out[k] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
 
 func (i *firecrackerInstance) Exec(ctx context.Context, req ExecRequest) (int, error) {
 	conn, br, err := dialFirecrackerVsock(ctx, i.vsock, fcGuestExecPort)
@@ -431,7 +630,7 @@ func (i *firecrackerInstance) Exec(ctx context.Context, req ExecRequest) (int, e
 	execReq := firecrackerExecRequest{
 		Command:     req.Command,
 		Cwd:         req.Cwd,
-		Env:         req.Env,
+		Env:         sanitizeGuestEnv(req.Env),
 		StreamStdin: req.Stdin != nil,
 	}
 	payload, err := json.Marshal(execReq)
@@ -533,24 +732,52 @@ func copyExecOutput(w io.Writer, data string) error {
 	return err
 }
 
+func (i *firecrackerInstance) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return i.Stop(ctx)
+}
+
 func (i *firecrackerInstance) Stop(ctx context.Context) error {
-	hc := &http.Client{
-		Timeout: 1 * time.Second,
-		Transport: &http.Transport{
-			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "unix", i.apiSock)
+	if i.apiSock != "" {
+		hc := &http.Client{
+			Timeout: 1 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", i.apiSock)
+				},
 			},
-		},
-	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPut, "http://localhost/actions", bytes.NewReader([]byte(`{"action_type":"SendCtrlAltDel"}`)))
-	req.Header.Set("Content-Type", "application/json")
-	if resp, err := hc.Do(req); err == nil {
-		_ = resp.Body.Close()
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPut, "http://localhost/actions", bytes.NewReader([]byte(`{"action_type":"SendCtrlAltDel"}`)))
+		req.Header.Set("Content-Type", "application/json")
+		if resp, err := hc.Do(req); err == nil {
+			_ = resp.Body.Close()
+		}
 	}
 
 	if i.cmd != nil && i.cmd.Process != nil {
 		_ = i.cmd.Process.Kill()
 		_ = i.cmd.Wait()
+		i.cmd = nil
+	}
+	if i.controlBridge != nil {
+		_ = i.controlBridge.Close()
+		i.controlBridge = nil
+	}
+	if i.tunnelBridge != nil {
+		_ = i.tunnelBridge.Close()
+		i.tunnelBridge = nil
+	}
+	if i.virtiofsdCmd != nil && i.virtiofsdCmd.Process != nil {
+		_ = i.virtiofsdCmd.Process.Kill()
+		_ = i.virtiofsdCmd.Wait()
+		i.virtiofsdCmd = nil
+	}
+	if i.virtiofsdSock != "" {
+		_ = os.Remove(i.virtiofsdSock)
+	}
+	if i.shortDir != "" {
+		_ = os.RemoveAll(i.shortDir)
 	}
 	return nil
 }

@@ -3,9 +3,12 @@
 package bashproxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,6 +22,219 @@ import (
 	"github.com/devlink123/fuse-box/internal/pathmap"
 	"github.com/devlink123/fuse-box/internal/protocol"
 )
+
+func TestInteractiveCommandClassification(t *testing.T) {
+	interactive := []string{
+		"gdb ./a.out",
+		"lldb -- ./a.out",
+		"dlv debug ./cmd/app",
+		"node inspect server.js",
+		"node",
+		"node -i",
+		"python3",
+		"python3 -i script.py",
+		"python3 -m pdb script.py",
+		"FOO=1 gdb -q ./app",
+		"cd build && gdb ./app",
+		"exec vim main.go",
+		"bash",
+		"bash -i",
+		"bash --norc",
+		"less README.md",
+	}
+	nonInteractive := []string{
+		"make -j8",
+		"python3 script.py",
+		"python3 -c 'print(1)'",
+		"python3 -m pytest",
+		"node server.js",
+		"node -e 'console.log(1)'",
+		"node --inspect-brk=9229 app.js",
+		"bash -c 'echo hi'",
+		"bash script.sh",
+		"git status",
+		"go test ./...",
+	}
+	for _, c := range interactive {
+		if !IsInteractiveCommand(simpleFields(c)) {
+			t.Errorf("expected %q to be interactive", c)
+		}
+	}
+	for _, c := range nonInteractive {
+		if IsInteractiveCommand(simpleFields(c)) {
+			t.Errorf("expected %q to be non-interactive", c)
+		}
+	}
+
+	if args, forced := stripPTYFlags([]string{"--pty", "-c", "gdb"}); !forced || len(args) != 2 || args[0] != "-c" {
+		t.Fatalf("stripPTYFlags: %v %v", args, forced)
+	}
+	if !envForcesPTY([]string{"FUSEBOX_FORCE_PTY=1"}) || envForcesPTY([]string{"FUSEBOX_FORCE_PTY=0"}) {
+		t.Fatalf("envForcesPTY mismatch")
+	}
+	if !hasInteractiveShellFlag([]string{"-ic", "gdb"}) || hasInteractiveShellFlag([]string{"-c", "echo -i"}) {
+		t.Fatalf("hasInteractiveShellFlag mismatch")
+	}
+
+	// Pipes (automation) never get a PTY unless forced, even for interactive tools.
+	inv := newInvocation(false, strings.NewReader(""), &bytes.Buffer{})
+	if inv.wantsPTY(simpleFields("gdb ./a.out"), true) {
+		t.Fatalf("non-tty invocation must stay in pipe mode")
+	}
+	if !newInvocation(true, nil, nil).wantsPTY(simpleFields("make"), false) {
+		t.Fatalf("forced invocation must use PTY")
+	}
+}
+
+func startPTYControlStack(t *testing.T) (hostDir, mountDir, sockPath string) {
+	t.Helper()
+	hostDir = t.TempDir()
+	mountDir = filepath.Join(t.TempDir(), "workspace")
+	sockPath = filepath.Join(t.TempDir(), "ctrl.sock")
+
+	mapper, err := pathmap.NewMapper(pathmap.Config{WorkspacePrefix: mountDir, HostRoot: hostDir, CaseSensitive: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := agent.New(agent.Config{ListenAddr: "127.0.0.1:0", AuthToken: "pty-tok", Mapper: mapper})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := ag.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ag.Close() })
+
+	ctrl := fusefs.NewController(fusefs.ControllerConfig{
+		ServerURL:      "ws://" + addr + protocol.TunnelPath,
+		AuthToken:      "pty-tok",
+		SessionID:      "pty-sess",
+		WorkspaceMount: mountDir,
+		ControlSock:    sockPath,
+	})
+	if err := ctrl.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ctrl.Close() })
+	return hostDir, mountDir, sockPath
+}
+
+func TestProxyBashPTYModeAndResizeForwarding(t *testing.T) {
+	if _, err := os.Stat("/dev/ptmx"); err != nil {
+		t.Skip("no /dev/ptmx")
+	}
+	_, mountDir, sockPath := startPTYControlStack(t)
+	runner := &Runner{ControlSock: sockPath, WorkspaceMount: mountDir, RealBash: "/bin/bash"}
+
+	// 1. `proxy-bash --pty -c ...` runs on the host with a real TTY and the caller's TERM.
+	var out, errBuf bytes.Buffer
+	rc := runner.RunEntrypoint("proxy-bash", []string{"--pty", "-c", `test -t 0 && test -t 1 && echo IS_TTY; echo "TERM=$TERM"; exit 4`},
+		mountDir, []string{"TERM=vt220", "PATH=/usr/bin:/bin"}, strings.NewReader(""), &out, &errBuf)
+	if rc != 4 || !strings.Contains(out.String(), "IS_TTY") || !strings.Contains(out.String(), "TERM=vt220") {
+		t.Fatalf("--pty run: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+
+	// Without --pty and with pipes, the same command stays in pipe mode (no TTY, stderr separate).
+	out.Reset()
+	errBuf.Reset()
+	rc = runner.RunEntrypoint("bash", []string{"-c", `test -t 1 && echo IS_TTY || echo NO_TTY; echo err >&2`},
+		mountDir, nil, strings.NewReader(""), &out, &errBuf)
+	if rc != 0 || strings.TrimSpace(out.String()) != "NO_TTY" || strings.TrimSpace(errBuf.String()) != "err" {
+		t.Fatalf("pipe mode regression: rc=%d out=%q err=%q", rc, out.String(), errBuf.String())
+	}
+
+	// FUSEBOX_FORCE_PTY=1 in the environment also forces PTY mode.
+	out.Reset()
+	rc = runner.RunEntrypoint("bash", []string{"-c", `test -t 1 && echo FORCED_TTY`},
+		mountDir, []string{"FUSEBOX_FORCE_PTY=1"}, strings.NewReader(""), &out, &errBuf)
+	if rc != 0 || !strings.Contains(out.String(), "FORCED_TTY") {
+		t.Fatalf("FUSEBOX_FORCE_PTY: rc=%d out=%q", rc, out.String())
+	}
+
+	// 2. In-band stdin + resize controls over the control socket reach the host PTY (SIGWINCH path).
+	conn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	enc := json.NewEncoder(conn)
+	if err := enc.Encode(fusefs.ControlRequest{
+		Op:      "exec_run",
+		Command: `echo "S1=$(stty size)"; read a; echo "S2=$(stty size)"; read b; echo "S3=$(stty size) $b"`,
+		Cwd:     "/",
+		PTY:     &protocol.PTYOptions{Rows: 24, Cols: 80},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	frames := make(chan fusefs.ControlStreamFrame, 256)
+	go func() {
+		sc := bufio.NewScanner(conn)
+		for sc.Scan() {
+			var f fusefs.ControlStreamFrame
+			if json.Unmarshal(sc.Bytes(), &f) == nil {
+				frames <- f
+			}
+		}
+		close(frames)
+	}()
+
+	var execID string
+	var acc strings.Builder
+	waitFor := func(substr string) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		for !strings.Contains(acc.String(), substr) {
+			select {
+			case f, ok := <-frames:
+				if !ok {
+					t.Fatalf("control stream closed waiting for %q; got %q", substr, acc.String())
+				}
+				switch f.Kind {
+				case "started":
+					execID = f.ExecID
+					if !f.PTY {
+						t.Fatalf("started frame reports pty=false")
+					}
+				case "stdout", "stderr":
+					acc.Write(f.Data)
+				case "exit":
+					acc.WriteString(fmt.Sprintf("<exit %d>", f.ExitCode))
+				case "error":
+					t.Fatalf("control error: %s", f.Message)
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %q; got %q", substr, acc.String())
+			}
+		}
+	}
+
+	waitFor("S1=24 80")
+	if execID == "" {
+		t.Fatalf("missing started frame with exec_id")
+	}
+	_ = enc.Encode(fusefs.ControlRequest{Op: "resize", Rows: 40, Cols: 120})
+	time.Sleep(300 * time.Millisecond)
+	_ = enc.Encode(fusefs.ControlRequest{Op: "stdin", Data: []byte("\r")})
+	waitFor("S2=40 120")
+
+	// Standalone exec_resize on a separate connection (e.g. from another SIGWINCH watcher).
+	rconn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.NewEncoder(rconn).Encode(fusefs.ControlRequest{Op: "exec_resize", ExecID: execID, Rows: 50, Cols: 160})
+	var ack fusefs.ControlStreamFrame
+	if err := json.NewDecoder(rconn).Decode(&ack); err != nil || ack.Kind != "ok" {
+		t.Fatalf("exec_resize ack: %+v %v", ack, err)
+	}
+	rconn.Close()
+	time.Sleep(300 * time.Millisecond)
+	_ = enc.Encode(fusefs.ControlRequest{Op: "stdin", Data: []byte("typed\r")})
+	waitFor("S3=50 160 typed")
+	waitFor("<exit 0>")
+}
 
 func TestProxyBashPushDownSysVirtVPIDAndCacheInvalidation(t *testing.T) {
 	hostDir := t.TempDir()

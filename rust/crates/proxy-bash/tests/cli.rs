@@ -1,0 +1,44 @@
+//! Binary-level checks that need no host: without `FUSEBOX_CONTROL_SOCK` proxy-bash falls back
+//! to the real local shell (and this test makes cargo build the binary for the interop suite).
+
+use std::process::Command;
+
+fn proxy_bash() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_proxy-bash"));
+    c.env_remove("FUSEBOX_CONTROL_SOCK");
+    c
+}
+
+#[test]
+fn local_fallback_preserves_streams_and_exit_code() {
+    let out = proxy_bash()
+        .args(["-c", "echo out; echo err >&2; exit 7"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7));
+    assert_eq!(out.stdout, b"out\n");
+    assert_eq!(out.stderr, b"err\n");
+}
+
+#[test]
+fn pty_flag_is_stripped_before_local_bash() {
+    let out = proxy_bash()
+        .args(["--pty", "-c", "echo $0-ok"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stdout).ends_with("-ok\n"));
+}
+
+#[test]
+fn unreachable_control_socket_reports_126() {
+    let out = proxy_bash()
+        .env("FUSEBOX_CONTROL_SOCK", "/nonexistent/fusebox-ctrl.sock")
+        .env("FUSEBOX_WORKSPACE", "/")
+        .current_dir("/")
+        .args(["-c", "echo never"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(126));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("fusebox: host proxy unavailable"));
+}

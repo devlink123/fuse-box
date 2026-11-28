@@ -43,6 +43,18 @@ type SessionSpec struct {
 	RootfsImagePath          string
 	ScratchImagePath         string
 	VsockCID                 uint32
+
+	// Firecracker zero-NIC KVM bridge options.
+	VirtiofsdBin       string // Optional host virtiofsd binary path for /workspace sharing
+	WorkspaceHostMount string // Optional host directory to export via virtiofsd (defaults to FUSEMountDir)
+	VirtioFSSockPath   string // Optional explicit vhost-user-fs Unix socket path
+	VirtioFSTag        string // Virtio-fs mount tag inside guest (default "workspace")
+	VirtioFSCache      string // virtiofsd --cache mode: "auto", "always", "never" (default "auto")
+	VirtioFSSandbox    string // virtiofsd --sandbox mode: "namespace", "chroot", "none" (default "namespace")
+	VsockControlPort   uint32 // Guest->host vsock port for ControlSocket bridge (default 5001)
+	VsockTunnelPort    uint32 // Guest->host vsock port for authenticating tunnel bridge (default 5002)
+	HostTunnelTarget   string // Optional upstream Host Agent WebSocket URL (e.g. "ws://127.0.0.1:8765/v1/tunnel")
+	HostTunnelToken    string // Host-side bearer token injected ONLY by host VsockTunnelBridge (never passed to guest)
 }
 
 type ExecRequest struct {

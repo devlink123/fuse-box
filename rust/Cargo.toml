@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fusebox-protocol",
+    "crates/fusebox-transport",
+    "crates/fusebox-fused",
+    "crates/proxy-bash",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/devlink123/fuse-box"
+rust-version = "1.75"
+
+[workspace.dependencies]
+fusebox-protocol = { path = "crates/fusebox-protocol" }
+fusebox-transport = { path = "crates/fusebox-transport" }
+
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+fuser = { version = "0.15", default-features = false, features = ["abi-7-19"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+signal-hook = { version = "0.3", default-features = false, features = ["iterator"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "handshake"] }
+uuid = { version = "1", features = ["v4"] }
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = true

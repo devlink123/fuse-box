@@ -10,5 +10,6 @@ func diskUsage(path string) (total uint64, free uint64) {
 		return 0, 0
 	}
 	bsize := uint64(st.Bsize)
-	return st.Blocks * bsize, st.Bavail * bsize
+	// Field signedness differs across Unix flavours (e.g. Bavail is int64 on FreeBSD).
+	return uint64(st.Blocks) * bsize, uint64(st.Bavail) * bsize
 }

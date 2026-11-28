@@ -6,31 +6,38 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 )
 
 func buildShellCommand(shellPref, command string, argv []string) *exec.Cmd {
-	var cmd *exec.Cmd
-	switch {
-	case shellPref == "none" && len(argv) > 0:
-		cmd = exec.Command(argv[0], argv[1:]...)
-	case shellPref == "pwsh" || (shellPref == "" || shellPref == "auto") && prefersPowerShell(command):
-		pwsh := findPowerShell()
-		cmd = exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command)
-	default:
-		if gitBash := findGitBash(); gitBash != "" {
-			cmd = exec.Command(gitBash, "-lc", command)
-		} else {
-			pwsh := findPowerShell()
-			cmd = exec.Command(pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command)
-		}
-	}
+	cmd := buildWindowsCommand(shellPref, command, argv, false)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP,
 	}
 	return cmd
+}
+
+// buildWindowsCommand resolves the host shell; interactive drops -NonInteractive so ConPTY REPLs can prompt.
+func buildWindowsCommand(shellPref, command string, argv []string, interactive bool) *exec.Cmd {
+	pwshArgs := func() []string {
+		args := []string{"-NoLogo", "-NoProfile"}
+		if !interactive {
+			args = append(args, "-NonInteractive")
+		}
+		return append(args, "-Command", command)
+	}
+	switch {
+	case shellPref == "none" && len(argv) > 0:
+		return exec.Command(argv[0], argv[1:]...)
+	case shellPref == "pwsh" || (shellPref == "" || shellPref == "auto") && prefersPowerShell(command):
+		return exec.Command(findPowerShell(), pwshArgs()...)
+	default:
+		if gitBash := findGitBash(); gitBash != "" {
+			return exec.Command(gitBash, "-lc", command)
+		}
+		return exec.Command(findPowerShell(), pwshArgs()...)
+	}
 }
 
 func prefersPowerShell(command string) bool {
@@ -74,21 +81,6 @@ func findGitBash() string {
 		return p
 	}
 	return ""
-}
-
-func terminateProcessTree(cmd *exec.Cmd, _ string, tree bool) error {
-	if cmd == nil || cmd.Process == nil {
-		return nil
-	}
-	pid := cmd.Process.Pid
-	if tree && pid > 0 {
-		// Use taskkill /T /F to kill the entire child process tree (holding serial ports, locks, sockets).
-		tk := exec.Command("taskkill.exe", "/T", "/F", "/PID", strconv.Itoa(pid))
-		if err := tk.Run(); err == nil {
-			return nil
-		}
-	}
-	return cmd.Process.Kill()
 }
 
 func supportedHostShells() []string {

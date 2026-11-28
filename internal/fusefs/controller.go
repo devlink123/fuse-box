@@ -39,23 +39,35 @@ type execSubscriber struct {
 }
 
 // ControlRequest is sent by proxy-bash over the local Unix domain socket.
+//
+// The first line on a connection selects the operation. For exec_run, further lines on the same connection
+// are in-band controls for the running command: "stdin" (Data/EOF), "resize" (Rows/Cols), and "signal".
+// A standalone "exec_resize" (ExecID/Rows/Cols) may also be sent on a fresh connection.
 type ControlRequest struct {
-	Op             string            `json:"op"` // sys_snapshot, kill_vpid, batch_stat, exec_run
-	VPID           int               `json:"vpid,omitempty"`
-	Signal         string            `json:"signal,omitempty"`
-	Paths          []string          `json:"paths,omitempty"`
-	Command        string            `json:"command,omitempty"`
-	Argv           []string          `json:"argv,omitempty"`
-	Cwd            string            `json:"cwd,omitempty"`
-	Env            map[string]string `json:"env,omitempty"`
-	Shell          string            `json:"shell,omitempty"`
-	TimeoutMs      int64             `json:"timeout_ms,omitempty"`
-	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	Op             string               `json:"op"` // sys_snapshot, kill_vpid, batch_stat, exec_run, exec_resize | in-band: stdin, resize, signal
+	VPID           int                  `json:"vpid,omitempty"`
+	ExecID         string               `json:"exec_id,omitempty"`
+	PTY            *protocol.PTYOptions `json:"pty,omitempty"`
+	Rows           uint16               `json:"rows,omitempty"`
+	Cols           uint16               `json:"cols,omitempty"`
+	Data           []byte               `json:"data,omitempty"`
+	EOF            bool                 `json:"eof,omitempty"`
+	Signal         string               `json:"signal,omitempty"`
+	Paths          []string             `json:"paths,omitempty"`
+	Command        string               `json:"command,omitempty"`
+	Argv           []string             `json:"argv,omitempty"`
+	Cwd            string               `json:"cwd,omitempty"`
+	Env            map[string]string    `json:"env,omitempty"`
+	Shell          string               `json:"shell,omitempty"`
+	TimeoutMs      int64                `json:"timeout_ms,omitempty"`
+	IdempotencyKey string               `json:"idempotency_key,omitempty"`
 }
 
 // ControlStreamFrame is streamed from Controller back to proxy-bash over the Unix socket.
 type ControlStreamFrame struct {
-	Kind     string             `json:"kind"` // snapshot, stdout, stderr, timeout_notice, exit, error, ok
+	Kind     string             `json:"kind"` // snapshot, started, stdout, stderr, timeout_notice, exit, error, ok
+	ExecID   string             `json:"exec_id,omitempty"`
+	PTY      bool               `json:"pty,omitempty"`
 	Data     []byte             `json:"data,omitempty"`
 	ExitCode int                `json:"exit_code,omitempty"`
 	VPID     int                `json:"vpid,omitempty"`
@@ -417,12 +429,25 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 	defer cancel()
 
 	// Detect client disconnect (e.g., Ctrl-C / SIGTERM in proxy-bash) so we cancel and kill host process tree!
+	// Subsequent lines are in-band controls (stdin / resize / signal) for exec_run.
 	connClosed := make(chan struct{})
+	inbound := make(chan ControlRequest, 64)
 	go func() {
-		var b [1]byte
-		_, _ = conn.Read(b[:])
-		close(connClosed)
-		cancel()
+		defer func() {
+			close(connClosed)
+			cancel()
+		}()
+		for scanner.Scan() {
+			var msg ControlRequest
+			if json.Unmarshal(scanner.Bytes(), &msg) != nil {
+				continue
+			}
+			select {
+			case inbound <- msg:
+			case <-ctx.Done():
+				return
+			}
+		}
 	}()
 
 	switch req.Op {
@@ -497,14 +522,64 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 		_ = enc.Encode(ControlStreamFrame{Kind: "ok"})
 
 	case "exec_run":
-		c.runControlExec(ctx, connClosed, enc, req)
+		c.runControlExec(ctx, connClosed, inbound, enc, req)
+
+	case "exec_resize":
+		if err := c.ResizeExec(ctx, req.ExecID, req.Rows, req.Cols); err != nil {
+			rpcErr := protocol.AsRPCError(err)
+			_ = enc.Encode(ControlStreamFrame{Kind: "error", Errno: rpcErr.Errno, Message: rpcErr.Message})
+			return
+		}
+		_ = enc.Encode(ControlStreamFrame{Kind: "ok"})
 
 	default:
 		_ = enc.Encode(ControlStreamFrame{Kind: "error", Errno: protocol.ErrnoNOTSUP, Message: "unknown control op"})
 	}
 }
 
-func (c *Controller) runControlExec(ctx context.Context, connClosed <-chan struct{}, enc *json.Encoder, req ControlRequest) {
+// ResizeExec forwards a terminal size change to the host as a fire-and-forget exec.resize notification.
+func (c *Controller) ResizeExec(ctx context.Context, execID string, rows, cols uint16) error {
+	if execID == "" {
+		return protocol.NewErrnoError(protocol.ErrnoINVAL, "exec_id required")
+	}
+	return c.client.Notify(ctx, c.cfg.SessionID, protocol.MethodExecResize, protocol.ExecResizeRequest{
+		ExecID: execID,
+		Rows:   rows,
+		Cols:   cols,
+	})
+}
+
+// forwardControlInput relays in-band controls in order, off the output path so keystroke RTTs never stall output.
+func (c *Controller) forwardControlInput(ctx context.Context, execID string, inbound <-chan ControlRequest) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case msg := <-inbound:
+			switch msg.Op {
+			case "stdin":
+				_ = c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodExecStdin, protocol.ExecStdinRequest{
+					ExecID: execID,
+					Data:   msg.Data,
+					EOF:    msg.EOF,
+				}, nil)
+			case "resize", "exec_resize":
+				_ = c.ResizeExec(ctx, execID, msg.Rows, msg.Cols)
+			case "signal":
+				sig := msg.Signal
+				if sig == "" {
+					sig = "SIGINT"
+				}
+				_ = c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodExecSignal, protocol.ExecSignalRequest{
+					ExecID: execID,
+					Signal: sig,
+				}, nil)
+			}
+		}
+	}
+}
+
+func (c *Controller) runControlExec(ctx context.Context, connClosed <-chan struct{}, inbound <-chan ControlRequest, enc *json.Encoder, req ControlRequest) {
 	idemKey := req.IdempotencyKey
 	if idemKey == "" {
 		idemKey = "exec-idem-" + uuid.NewString()
@@ -518,6 +593,7 @@ func (c *Controller) runControlExec(ctx context.Context, connClosed <-chan struc
 		Env:       req.Env,
 		Shell:     req.Shell,
 		TimeoutMs: req.TimeoutMs,
+		PTY:       req.PTY,
 	}, &startResp)
 	if err != nil {
 		rpcErr := protocol.AsRPCError(err)
@@ -566,6 +642,11 @@ func (c *Controller) runControlExec(ctx context.Context, connClosed <-chan struc
 		_ = enc.Encode(ControlStreamFrame{Kind: "exit", ExitCode: startResp.ExitCode, VPID: vpidEntry.VPID})
 		return
 	}
+
+	if req.PTY != nil {
+		_ = enc.Encode(ControlStreamFrame{Kind: "started", ExecID: startResp.ExecID, PTY: startResp.PTY, VPID: vpidEntry.VPID})
+	}
+	go c.forwardControlInput(ctx, startResp.ExecID, inbound)
 
 	reportTicker := time.NewTicker(c.cfg.ReportTimeout)
 	defer reportTicker.Stop()
@@ -626,6 +707,10 @@ func (c *Controller) runControlExec(ctx context.Context, connClosed <-chan struc
 			}
 
 		case <-reportTicker.C:
+			if req.PTY != nil {
+				// Interactive sessions are expected to run long; a notice would corrupt the TUI screen.
+				continue
+			}
 			_ = enc.Encode(ControlStreamFrame{
 				Kind:    "timeout_notice",
 				VPID:    vpidEntry.VPID,

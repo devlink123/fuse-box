@@ -2,10 +2,79 @@ package policy
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/devlink123/fuse-box/internal/protocol"
 )
+
+const (
+	hookHelperEnv     = "GO_WANT_POLICY_HOOK_HELPER"
+	hookHelperModeEnv = "GO_POLICY_HOOK_MODE"
+)
+
+// policyHookCommand returns a portable plugin-hook command line that re-executes this test binary as a
+// tiny helper subprocess (see TestHelperPolicyHookProcess). It needs no external interpreter (python3), so
+// it behaves identically on Windows (cmd.exe /C), Linux and macOS (/bin/sh -c).
+func policyHookCommand(t *testing.T, mode string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	if runtime.GOOS == "windows" && strings.ContainsAny(exe, " \t") {
+		// Go's cmd.exe argument escaping cannot express a quoted executable path with spaces.
+		t.Skipf("test binary path contains spaces on Windows: %s", exe)
+	}
+	t.Setenv(hookHelperEnv, "1")
+	t.Setenv(hookHelperModeEnv, mode)
+	return exe + " -test.run=TestHelperPolicyHookProcess"
+}
+
+// TestHelperPolicyHookProcess is not a real test: it is the plugin-hook subprocess body invoked via
+// policyHookCommand. It reads the hook JSON payload on stdin and prints a hook decision on stdout.
+func TestHelperPolicyHookProcess(t *testing.T) {
+	if os.Getenv(hookHelperEnv) != "1" {
+		return
+	}
+	var in struct {
+		Command string `json:"command"`
+		Cwd     string `json:"cwd"`
+	}
+	if err := json.NewDecoder(os.Stdin).Decode(&in); err != nil {
+		fmt.Fprintf(os.Stderr, "decode hook input: %v\n", err)
+		os.Exit(2)
+	}
+	var out map[string]any
+	switch os.Getenv(hookHelperModeEnv) {
+	case "basic":
+		if strings.Contains(in.Command, "FORBID_BY_HOOK") {
+			out = map[string]any{"allow": false, "reason": "hook blocked"}
+		} else {
+			rewrite := ""
+			if in.Command == "git status" {
+				rewrite = "git status --short"
+			}
+			out = map[string]any{"allow": true, "rewrite_command": rewrite}
+		}
+	case "no-hostroot":
+		const hostRoot = "/srv/users/alice/scope-project"
+		if strings.Contains(in.Command, hostRoot) || strings.Contains(in.Cwd, hostRoot) {
+			fmt.Fprintln(os.Stderr, "host root leaked to hook")
+			os.Exit(1)
+		}
+		out = map[string]any{"allow": true}
+	default:
+		fmt.Fprintln(os.Stderr, "unknown hook helper mode")
+		os.Exit(2)
+	}
+	_ = json.NewEncoder(os.Stdout).Encode(out)
+	os.Exit(0)
+}
 
 func TestPolicyThreeLayersAndHardwareApproval(t *testing.T) {
 	cfg := DefaultConfig()
@@ -22,7 +91,7 @@ func TestPolicyThreeLayersAndHardwareApproval(t *testing.T) {
 	})
 	cfg.Hooks = PluginHooks{
 		// Fail-closed hook check: rewrite "git status" -> "git status --short", deny if command contains "FORBID_BY_HOOK".
-		OnExec:        `python3 -c 'import sys, json; d=json.load(sys.stdin); print(json.dumps({"allow": False, "reason": "hook blocked"} if "FORBID_BY_HOOK" in d["command"] else {"allow": True, "rewrite_command": "git status --short" if d["command"]=="git status" else ""}))'`,
+		OnExec:        policyHookCommand(t, "basic"),
 		TimeoutMillis: 2000,
 	}
 
@@ -115,7 +184,7 @@ func TestPolicyHostRootNormalizationPOSIXAndWindowsInRawCommand(t *testing.T) {
 	posixCfg.WorkspacePrefix = "/workspace"
 	var hookSawCmd, hookSawCwd string
 	posixCfg.Hooks = PluginHooks{
-		OnExec:        `python3 -c 'import sys, json; d=json.load(sys.stdin); assert "/srv/users/alice/scope-project" not in d["command"] and "/srv/users/alice/scope-project" not in d.get("cwd", ""); print(json.dumps({"allow": True}))'`,
+		OnExec:        policyHookCommand(t, "no-hostroot"),
 		TimeoutMillis: 2000,
 	}
 	posixEng := NewEngine(posixCfg, nil)

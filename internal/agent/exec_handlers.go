@@ -2,14 +2,15 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/devlink123/fuse-box/internal/protocol"
 )
@@ -66,6 +67,11 @@ func (a *Agent) translateGuestWorkspaceRefs(cmdStr string, argv []string) (strin
 	return replaceRef(cmdStr), outArgv
 }
 
+type namedStream struct {
+	name string
+	r    io.Reader
+}
+
 func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
 	start := time.Now()
 	req, err := decodeParams[protocol.ExecStartRequest](env.Params)
@@ -85,11 +91,12 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 			existing.mu.Unlock()
 			return protocol.ExecStartResponse{
 				ExecID:      existing.execID,
-				HostPID:     existing.cmd.Process.Pid,
+				HostPID:     existing.pid,
 				Reattached:  true,
 				StartedAtNs: existing.startedAtNs,
 				AlreadyDone: !running,
 				ExitCode:    exitCode,
+				PTY:         existing.pty != nil,
 			}, nil
 		}
 	}
@@ -124,42 +131,83 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		rewrittenCmd = a.cfg.Mapper.SanitizeHostPaths(rewrittenCmd)
 	}
 	execCmdStr, execArgv := a.translateGuestWorkspaceRefs(rewrittenCmd, sanitizedArgv)
-
-	cmd := buildShellCommand(req.Shell, execCmdStr, execArgv)
-	cmd.Dir = hostCwd
-	cmd.Env = a.assembleExecEnv(req.Env)
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
-	}
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, protocol.ClassifyOSError(err)
-	}
-
-	if err := cmd.Start(); err != nil {
-		a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, err, time.Since(start))
-		return nil, protocol.ClassifyOSError(err)
-	}
+	execEnv := a.assembleExecEnv(req.Env)
 
 	execID := a.nextExec()
 	mp := &managedProc{
-		execID:      execID,
-		idemKey:     env.IdempotencyKey,
-		sessionID:   sess.id,
-		command:     rewrittenCmd,
-		cwd:         normCwd,
-		cmd:         cmd,
-		stdin:       stdinPipe,
-		startedAtNs: time.Now().UnixNano(),
-		running:     true,
-		doneCh:      make(chan struct{}),
+		execID:    execID,
+		idemKey:   env.IdempotencyKey,
+		sessionID: sess.id,
+		command:   rewrittenCmd,
+		cwd:       normCwd,
+		running:   true,
+		doneCh:    make(chan struct{}),
 	}
+	var (
+		streams []namedStream
+		wait    func() (*os.ProcessState, error)
+	)
+
+	if req.PTY != nil {
+		rows, cols := normalizePTYSize(req.PTY.Rows, req.PTY.Cols)
+		pp, pErr := startPTYProcess(req.Shell, execCmdStr, execArgv, hostCwd, withTermEnv(execEnv, req.PTY.Term), rows, cols)
+		switch {
+		case pErr == nil:
+			mp.process = pp.process
+			mp.guard = pp.guard
+			mp.pty = pp.pty
+			mp.stdin = pp.pty
+			wait = pp.wait
+			streams = []namedStream{{name: "stdout", r: pp.pty}}
+		case errors.Is(pErr, errPTYUnsupported):
+			// Fall back to plain pipes; the response reports pty=false.
+		default:
+			a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, pErr, time.Since(start))
+			return nil, protocol.ClassifyOSError(pErr)
+		}
+	}
+
+	if mp.process == nil {
+		cmd := buildShellCommand(req.Shell, execCmdStr, execArgv)
+		cmd.Dir = hostCwd
+		cmd.Env = execEnv
+		prepareGuardedStart(cmd)
+
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			return nil, protocol.ClassifyOSError(err)
+		}
+		stderrPipe, err := cmd.StderrPipe()
+		if err != nil {
+			return nil, protocol.ClassifyOSError(err)
+		}
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			return nil, protocol.ClassifyOSError(err)
+		}
+
+		if err := cmd.Start(); err != nil {
+			a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, err, time.Since(start))
+			return nil, protocol.ClassifyOSError(err)
+		}
+		guard, gErr := attachProcessGuard(cmd.Process)
+		if gErr != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, gErr, time.Since(start))
+			return nil, protocol.ClassifyOSError(gErr)
+		}
+		mp.process = cmd.Process
+		mp.guard = guard
+		mp.stdin = stdinPipe
+		wait = func() (*os.ProcessState, error) {
+			err := cmd.Wait()
+			return cmd.ProcessState, err
+		}
+		streams = []namedStream{{name: "stdout", r: stdoutPipe}, {name: "stderr", r: stderrPipe}}
+	}
+	mp.pid = mp.process.Pid
+	mp.startedAtNs = time.Now().UnixNano()
 
 	sess.mu.Lock()
 	sess.procs[execID] = mp
@@ -169,9 +217,10 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 	sess.mu.Unlock()
 
 	var seq uint64
-	streamDone := make(chan struct{}, 2)
-	go a.pumpExecStream(sess, mp, "stdout", stdoutPipe, &seq, streamDone)
-	go a.pumpExecStream(sess, mp, "stderr", stderrPipe, &seq, streamDone)
+	streamDone := make(chan struct{}, len(streams))
+	for _, s := range streams {
+		go a.pumpExecStream(sess, mp, s.name, s.r, &seq, streamDone)
+	}
 
 	// Optional hard timeout enforcement on host side.
 	if req.TimeoutMs > 0 {
@@ -179,29 +228,52 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 			select {
 			case <-mp.doneCh:
 			case <-time.After(timeout):
-				_ = terminateProcessTree(mp.cmd, "SIGKILL", true)
+				_ = mp.terminate("SIGKILL", true)
 			}
 		}(time.Duration(req.TimeoutMs) * time.Millisecond)
 	}
 
 	go func() {
-		<-streamDone
-		<-streamDone
-		waitErr := cmd.Wait()
+		var (
+			state   *os.ProcessState
+			waitErr error
+		)
+		if mp.pty != nil {
+			// The terminal may stay open after the root exits (descendants, or ConPTY which only reports EOF
+			// once the console is closed), so wait for the process first and then drain for a bounded time.
+			state, waitErr = wait()
+			drained := false
+			select {
+			case <-streamDone:
+				drained = true
+			case <-time.After(ptyDrainGrace):
+			}
+			mp.guard.release()
+			_ = mp.pty.Close()
+			if !drained {
+				select {
+				case <-streamDone:
+				case <-time.After(2 * time.Second):
+				}
+			}
+		} else {
+			for range streams {
+				<-streamDone
+			}
+			state, waitErr = wait()
+			mp.guard.release()
+		}
+
 		code := 0
 		errStr := ""
 		if waitErr != nil {
-			if exitErr, ok := waitErr.(*os.PathError); ok {
-				errStr = exitErr.Error()
-				code = 1
-			} else if cmd.ProcessState != nil {
-				code = cmd.ProcessState.ExitCode()
-			} else {
-				code = 1
-			}
 			errStr = waitErr.Error()
-		} else if cmd.ProcessState != nil {
-			code = cmd.ProcessState.ExitCode()
+			code = 1
+			if state != nil {
+				code = state.ExitCode()
+			}
+		} else if state != nil {
+			code = state.ExitCode()
 		}
 
 		mp.mu.Lock()
@@ -230,17 +302,52 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 
 	return protocol.ExecStartResponse{
 		ExecID:      execID,
-		HostPID:     cmd.Process.Pid,
+		HostPID:     mp.pid,
 		Reattached:  false,
 		StartedAtNs: mp.startedAtNs,
+		PTY:         mp.pty != nil,
 	}, nil
+}
+
+// terminate delivers a signal to the process (tree). Graceful interrupts of a ConPTY child are sent as Ctrl-C
+// input because the child is attached to the pseudo console, not to the agent's console group.
+func (p *managedProc) terminate(sig string, tree bool) error {
+	if p.pty != nil && runtime.GOOS == "windows" && !tree {
+		switch strings.ToUpper(sig) {
+		case "", "SIGINT", "INT", "2", "SIGTERM", "TERM", "15":
+			if _, err := p.pty.Write([]byte{0x03}); err == nil {
+				return nil
+			}
+		}
+	}
+	return terminateProcessTree(p.process, p.guard, sig, tree)
 }
 
 func (a *Agent) pumpExecStream(sess *sessionState, mp *managedProc, streamName string, r io.Reader, seq *uint64, done chan<- struct{}) {
 	defer func() { done <- struct{}{} }()
+	a.pumpStream(r, func(data []byte, truncated bool) {
+		sess.mu.Lock()
+		peer := sess.peer
+		sess.mu.Unlock()
+		if peer != nil {
+			_ = peer.Notify(context.Background(), sess.id, protocol.MethodExecOutput, protocol.ExecOutputNotification{
+				ExecID:    mp.execID,
+				Stream:    streamName,
+				Seq:       atomic.AddUint64(seq, 1),
+				Data:      data,
+				Truncated: truncated,
+			})
+		}
+	})
+}
+
+// pumpStream reads r until EOF/error, enforcing the output cap, scrubbing secrets, and sanitizing UTF-8.
+// Incomplete multi-byte sequences at a read boundary are carried into the next chunk.
+func (a *Agent) pumpStream(r io.Reader, emit func(data []byte, truncated bool)) {
 	buf := make([]byte, 16*1024)
 	totalSent := 0
 	capped := false
+	var carry []byte
 
 	for {
 		n, err := r.Read(buf)
@@ -260,43 +367,23 @@ func (a *Agent) pumpExecStream(sess *sessionState, mp *managedProc, streamName s
 				totalSent += len(chunk)
 			}
 
-			cleanChunk := sanitizeUTF8(a.cfg.Auditor.ScrubBytes(chunk))
-			sess.mu.Lock()
-			peer := sess.peer
-			sess.mu.Unlock()
-			if peer != nil {
-				_ = peer.Notify(context.Background(), sess.id, protocol.MethodExecOutput, protocol.ExecOutputNotification{
-					ExecID:    mp.execID,
-					Stream:    streamName,
-					Seq:       atomic.AddUint64(seq, 1),
-					Data:      cleanChunk,
-					Truncated: truncated,
-				})
+			data := make([]byte, 0, len(carry)+len(chunk))
+			data = append(append(data, carry...), chunk...)
+			carry = nil
+			if !truncated {
+				data, carry = splitIncompleteUTF8(data)
+			}
+			if len(data) > 0 {
+				emit(sanitizeUTF8(a.cfg.Auditor.ScrubBytes(data)), truncated)
 			}
 		}
 		if err != nil {
+			if len(carry) > 0 {
+				emit(sanitizeUTF8(a.cfg.Auditor.ScrubBytes(carry)), false)
+			}
 			return
 		}
 	}
-}
-
-func sanitizeUTF8(b []byte) []byte {
-	if utf8.Valid(b) {
-		return append([]byte(nil), b...)
-	}
-	return []byte(stringsToValidUTF8(string(b)))
-}
-
-func stringsToValidUTF8(s string) string {
-	out := make([]rune, 0, len(s))
-	for _, r := range s {
-		if r == utf8.RuneError {
-			out = append(out, '?')
-		} else {
-			out = append(out, r)
-		}
-	}
-	return string(out)
 }
 
 func (a *Agent) handleExecStatus(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
@@ -324,7 +411,7 @@ func (a *Agent) handleExecStatus(_ context.Context, sess *sessionState, env *pro
 	return protocol.ExecStatusResponse{
 		Found:       true,
 		ExecID:      mp.execID,
-		HostPID:     mp.cmd.Process.Pid,
+		HostPID:     mp.pid,
 		Running:     running,
 		ExitCode:    exitCode,
 		StartedAtNs: mp.startedAtNs,
@@ -350,9 +437,48 @@ func (a *Agent) handleExecStdin(_ context.Context, sess *sessionState, env *prot
 		}
 	}
 	if req.EOF {
-		_ = mp.stdin.Close()
+		if mp.pty != nil {
+			// Closing the master would hang up the whole terminal; send the EOF character instead.
+			_, _ = mp.pty.Write([]byte{0x04})
+		} else {
+			_ = mp.stdin.Close()
+		}
 	}
 	return map[string]bool{"ok": true}, nil
+}
+
+func (a *Agent) handleExecResize(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	req, err := decodeParams[protocol.ExecResizeRequest](env.Params)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.resizeExec(sess, req); err != nil {
+		return nil, err
+	}
+	return map[string]bool{"ok": true}, nil
+}
+
+func (a *Agent) resizeExec(sess *sessionState, req protocol.ExecResizeRequest) error {
+	sess.mu.Lock()
+	mp, ok := sess.procs[req.ExecID]
+	sess.mu.Unlock()
+	if !ok {
+		return protocol.NewErrnoError(protocol.ErrnoNOENT, fmt.Sprintf("process %s not found", req.ExecID))
+	}
+	if mp.pty == nil {
+		return protocol.NewErrnoError(protocol.ErrnoINVAL, "exec is not attached to a pty")
+	}
+	mp.mu.Lock()
+	running := mp.running
+	mp.mu.Unlock()
+	if !running {
+		return nil
+	}
+	rows, cols := normalizePTYSize(req.Rows, req.Cols)
+	if err := mp.pty.Resize(rows, cols); err != nil {
+		return protocol.ClassifyOSError(err)
+	}
+	return nil
 }
 
 func (a *Agent) handleExecSignal(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
@@ -372,7 +498,7 @@ func (a *Agent) handleExecSignal(_ context.Context, sess *sessionState, env *pro
 	if !running {
 		return map[string]bool{"signaled": false}, nil
 	}
-	if err := terminateProcessTree(mp.cmd, req.Signal, req.Tree); err != nil {
+	if err := mp.terminate(req.Signal, req.Tree); err != nil {
 		return nil, protocol.ClassifyOSError(err)
 	}
 	a.recordAudit(sess.id, "exec", "exec.signal", mp.cwd, mp.command+" ["+req.Signal+"]", nil, 0)
@@ -397,7 +523,7 @@ func (a *Agent) handleExecList(_ context.Context, sess *sessionState, _ *protoco
 		}
 		out = append(out, protocol.ProcessInfo{
 			ExecID:      p.execID,
-			HostPID:     p.cmd.Process.Pid,
+			HostPID:     p.pid,
 			Command:     a.cfg.Auditor.ScrubString(p.command),
 			Cwd:         p.cwd,
 			StartedAtNs: p.startedAtNs,

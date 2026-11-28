@@ -1,0 +1,18 @@
+[package]
+name = "proxy-bash"
+description = "Drop-in bash/tool shim that pushes commands down to the Fuse-Box host over ctrl.sock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "proxy-bash"
+path = "src/main.rs"
+
+[dependencies]
+fusebox-protocol.workspace = true
+libc.workspace = true
+signal-hook.workspace = true
+uuid.workspace = true

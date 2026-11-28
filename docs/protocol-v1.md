@@ -102,7 +102,7 @@ Notification `rpc.cancel` with `{"target_id": "req-1042"}` aborts the in-flight 
 
 ## 3. Session & Management RPCs
 
-- `session.open`: Registers or resumes a session (`session_id`, `client_version`, `workspace_mount`). Returns `capabilities` (thresholds, host OS, case-sensitivity, supported shells) and initial `host_metrics`.
+- `session.open`: Registers or resumes a session (`session_id`, `client_version`, `workspace_mount`). Returns `capabilities` (thresholds, host OS, case-sensitivity, supported shells, `supports_pty`) and initial `host_metrics`.
 - `session.close`: Releases all open file handles, kills all session-owned process trees, stops session-owned TCP forwarders, and flushes audit records.
 - `session.ping`: Liveness check returning monotonic echo + current `host_metrics`.
 - `sys.info`: Queries current host CPU cores, model, total/free RAM, workspace disk usage (`total_bytes`, `free_bytes`), hostname, username, home dir, OS/arch, and IANA timezone / UTC offset.
@@ -148,13 +148,23 @@ All guest paths are virtual workspace-relative paths (e.g., `/src/main.go` or `/
     "cwd": "/subproject",
     "env": { "CI": "1" },
     "shell": "auto|bash|pwsh|none",
-    "timeout_ms": 30000
+    "timeout_ms": 30000,
+    "pty": { "rows": 30, "cols": 100, "term": "xterm-256color" }
   }
   ```
-  Returns `{ "exec_id": "exec-77", "host_pid": 18420, "reattached": false, "started_at_ns": 1730000000 }`.
+  Returns `{ "exec_id": "exec-77", "host_pid": 18420, "reattached": false, "started_at_ns": 1730000000, "pty": true }`.
+  - `pty` (optional): runs the command attached to a host pseudo-terminal so interactive debuggers and TUIs (`gdb`, `lldb`, `dlv`, `node inspect`, `python3` REPL, `vim`) see `isatty(0/1/2) == 1`.
+    - Linux/macOS: pure-Go `/dev/ptmx` allocation; the child becomes a session leader with the PTY slave as its controlling terminal.
+    - Windows 10 1809+: ConPTY (`CreatePseudoConsole`). If ConPTY is unavailable the host silently falls back to pipes and returns `"pty": false`.
+    - `rows`/`cols` of `0` default to `24x80`. `term` sets `TERM` (default `xterm-256color` unless the caller's `env` already provides `TERM`).
+    - stdout and stderr are merged into a single `exec.output` stream named `stdout`; ANSI/VT escape bytes are passed through unmodified, and multi-byte UTF-8 sequences split across reads are reassembled before sanitization.
+    - `exec.stdin` bytes are written to the PTY master (raw keystrokes, e.g. `\u0003` for Ctrl-C). `"eof": true` sends the terminal EOF character (`Ctrl-D`) instead of closing the terminal.
+    - Path sanitization, `CheckExec` policy evaluation, secret scrubbing, and audit recording apply identically to PTY and pipe mode.
+- `exec.resize`: `{ "exec_id": "exec-77", "rows": 45, "cols": 132 }` — updates the PTY window size (`TIOCSWINSZ` / `ResizePseudoConsole`; the child receives `SIGWINCH` on Unix). Normally sent as a fire-and-forget **notification** (no `id`) on terminal resize; also accepted as a request returning `{ "ok": true }`. Requests for unknown `exec_id` fail with `ENOENT`; for non-PTY processes with `EINVAL`. Notifications never produce a response.
 - `exec.status`: Queries status by `exec_id` or `idempotency_key` during reconnect reconciliation (`running`, `exited`, `exit_code`, buffered output offset).
 - `exec.stdin`: `{ "exec_id": "exec-77", "data": "...", "eof": false }`.
 - `exec.signal`: `{ "exec_id": "exec-77", "signal": "SIGTERM|SIGKILL|SIGINT", "tree": true }` — kills entire host process tree when `tree` is `true`.
+  - Windows hosts: every spawned process is assigned (while still suspended) to a dedicated Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and breakaway disabled. `SIGKILL` or `tree: true` calls `TerminateJobObject` (falling back to `taskkill /T /F` if the job could not be created or assigned, e.g. on pre-Windows 8 nested-job restrictions); graceful `SIGINT`/`SIGTERM` without `tree` sends `CTRL_BREAK_EVENT` to the process group (or `Ctrl-C` input for ConPTY sessions). The job handle is closed as soon as the root process exits, so detached grandchildren are always reaped, including when `fusebox-agent.exe` itself crashes.
 - `exec.list`: Lists active processes owned **exclusively** by `session_id` so guest `ps` never sees unrelated host user processes.
 - Notifications from Host -> Guest:
   - `exec.output`: `{ "exec_id": "exec-77", "stream": "stdout|stderr", "seq": 1, "data": "...", "truncated": false }`

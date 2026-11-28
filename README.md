@@ -12,6 +12,7 @@
 | [`docs/user-guide.md`](docs/user-guide.md) | **User & Operator Guide** — static builds (Linux/Windows/macOS), step-by-step quickstart, full CLI flag reference, `policy.yaml` & plugin hook guide, Firecracker rootfs setup, DuckDB audit analytics, and troubleshooting. |
 | [`docs/protocol-v1.md`](docs/protocol-v1.md) | **Wire Protocol v1 Specification** — language-agnostic WebSocket JSON-RPC 2.0 protocol for Track A (Go) and Track B (Rust `fuser` + `tokio`) interoperability. |
 | [`docs/handoff.md`](docs/handoff.md) | **Session Handoff & Continuation Guide** — current `main` baseline, merged PR summary, critical security invariants, verification commands, and prioritized next milestones. |
+| [`rust/README.md`](rust/README.md) | **Track B (Rust) Guest Daemon** — `fuser` + `tokio` `fusebox-fused` and `proxy-bash`, wire-compatibility notes, build/test commands, and binary/RSS footprint table. |
 | [`docs/fuse-remote-exec-design.md`](docs/fuse-remote-exec-design.md) | **Original Design & Edge-Case Analysis** — initial problem statement, WAN RTT math, and cross-platform failure-mode matrix. |
 
 ---
@@ -87,7 +88,29 @@ export FUSEBOX_TOKEN="replace-with-strong-random-token"
   -- claude
 ```
 
-### 3. Export SQLite Audit Log for DuckDB Analytics
+### 3. Approval Channel, Interactive PTY/TUI, Firecracker Zero-NIC, and Rust Guest
+
+```bash
+# Interactive approval for RequireApproval operations (hardware flashing, deletes). Fails closed.
+#   --approval-mode deny|tty|webhook|desktop|command|auto   (default auto)
+./dist/fusebox-agent serve --root ./proj --approval-mode tty
+./dist/fusebox-agent serve --root ./proj \
+  --approval-mode webhook --approval-webhook-url https://approvals.example.com/fusebox
+
+# Interactive debuggers / TUIs get a host PTY (exec.start pty + exec.resize); ConPTY on Windows
+proxy-bash --pty -c 'gdb ./a.out'          # or FUSEBOX_FORCE_PTY=1; bare `proxy-bash` on a TTY = host `bash -i`
+
+# Firecracker microVMs run with zero NICs: host vsock bridges (exec 5000, control 5001, tunnel 5002)
+# plus optional virtiofsd /workspace share (SessionSpec.VirtiofsdBin / WorkspaceHostMount)
+fusebox-guest-agent --bridge-control --tunnel-listen 127.0.0.1:8765     # inside the microVM
+
+# Track B: drop-in Rust (fuser + tokio) fusebox-fused and proxy-bash, ~1.7 MB / 4.7 MB RSS
+(cd rust && cargo build --release)
+```
+
+See [`docs/user-guide.md`](docs/user-guide.md) sections 4.3 and 5 for flags and [`rust/README.md`](rust/README.md) for Track B.
+
+### 4. Export SQLite Audit Log for DuckDB Analytics
 
 ```bash
 ./dist/fusebox-agent audit-export \
@@ -103,6 +126,10 @@ export FUSEBOX_TOKEN="replace-with-strong-random-token"
 ```bash
 # Run unit + live /dev/fuse + namespace/seccomp/netns E2E integration tests
 go test -v -race -count=1 ./...
+
+# Track B (Rust guest daemon) format check + workspace tests incl. live Go<->Rust /dev/fuse interop
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo test --manifest-path rust/Cargo.toml --workspace
 
 # Run 0ms / 100ms / 200ms simulated relay RTT benchmark
 go run ./cmd/fusebox-bench --files 40

@@ -572,6 +572,11 @@ type remoteReadHandle struct {
 	startedAt0  bool
 	nextSeqOff  int64
 	seqBytesSum int64
+	// tripped is sticky: once a sequential slurp hit the large-file guard, any
+	// retry or continuation at/after tripOff on this handle keeps returning
+	// EFBIG instead of resetting the sequential state and slipping past.
+	tripped bool
+	tripOff int64
 }
 
 var (
@@ -583,7 +588,12 @@ func (h *remoteReadHandle) Read(ctx context.Context, dest []byte, off int64) (fu
 	// Enforce Large File Guard: reject unwindowed sequential slurps from offset 0 exceeding largeGuard (default 1 MB),
 	// while still permitting targeted non-zero offset window reads!
 	h.mu.Lock()
+	if h.tripped && off != 0 && off >= h.tripOff {
+		h.mu.Unlock()
+		return nil, syscall.EFBIG
+	}
 	if off == 0 {
+		h.tripped = false
 		h.startedAt0 = true
 		h.nextSeqOff = int64(len(dest))
 		h.seqBytesSum = int64(len(dest))
@@ -595,6 +605,10 @@ func (h *remoteReadHandle) Read(ctx context.Context, dest []byte, off int64) (fu
 		h.startedAt0 = false
 	}
 	overGuard := h.fileSize > h.largeGuard && h.startedAt0 && (off+int64(len(dest)) > h.largeGuard || int64(len(dest)) > h.largeGuard)
+	if overGuard && !h.tripped {
+		h.tripped = true
+		h.tripOff = off
+	}
 	h.mu.Unlock()
 
 	if overGuard {

@@ -219,5 +219,12 @@ func (a *Agent) handleNotification(_ *transport.Peer, env *protocol.Envelope) {
 		if exists {
 			_ = conn.Close()
 		}
+
+	case protocol.MethodExecResize:
+		req, err := decodeParams[protocol.ExecResizeRequest](env.Params)
+		if err != nil {
+			return
+		}
+		_ = a.resizeExec(sess, req)
 	}
 }

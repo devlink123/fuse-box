@@ -1,0 +1,4 @@
+# Keep shell scripts (and the CI workflow) LF so `bash -n` works on Windows/WSL2 checkouts.
+*.sh text eol=lf
+scripts/** text eol=lf
+.github/workflows/*.yml text eol=lf

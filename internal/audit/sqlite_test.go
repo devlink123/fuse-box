@@ -192,3 +192,41 @@ func TestAgentAuditNormalizesLiteralHostRootInCommandColumn(t *testing.T) {
 		t.Fatalf("expected normalized /workspace commands in audit rows (cat=%v, node=%v): %+v", sawCatNormalized, sawNodeNormalized, rows)
 	}
 }
+
+func TestScrubSecretsBase64SlashValues(t *testing.T) {
+	const awsSecret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+	const awsSecretPlus = "abcd+EFGH/ijkl+MNOP/qrst+UVWX/yz0123456=="
+
+	for _, in := range []string{
+		"AWS_SECRET_ACCESS_KEY=" + awsSecret + " aws s3 ls",
+		"export AWS_SECRET_ACCESS_KEY=" + awsSecret,
+		"AWS_SECRET_ACCESS_KEY=" + awsSecret + "; echo done",
+		`AWS_SECRET_ACCESS_KEY="` + awsSecret + `" aws s3 ls`,
+		"AWS_SECRET_ACCESS_KEY=" + awsSecretPlus + " aws s3 ls",
+	} {
+		out := ScrubSecrets(in)
+		for _, leak := range []string{"wJalr", "K7MDENG", "bPxRfiCYEXAMPLEKEY", "abcd+EFGH", "qrst+UVWX", "yz0123456"} {
+			if strings.Contains(out, leak) {
+				t.Errorf("ScrubSecrets(%q) = %q leaked %q", in, out, leak)
+			}
+		}
+		if !strings.Contains(out, "AWS_SECRET_ACCESS_KEY=") || !strings.Contains(out, "[REDACTED]") {
+			t.Errorf("ScrubSecrets(%q) = %q: expected name preserved + [REDACTED]", in, out)
+		}
+	}
+	if got := ScrubSecrets("AWS_SECRET_ACCESS_KEY=" + awsSecret + " aws s3 ls"); got != "AWS_SECRET_ACCESS_KEY=[REDACTED] aws s3 ls" {
+		t.Errorf("unexpected scrub shape: %q", got)
+	}
+
+	// Non-secret args / ordinary file paths must be untouched.
+	for _, keep := range []string{
+		"go test ./internal/audit/... -run Foo",
+		"cat /workspace/src/a+b/c=d.txt",
+		"cp --target-directory=/workspace/out/dir /workspace/in/file.txt",
+		"make OUT=/workspace/build/output.bin",
+	} {
+		if got := ScrubSecrets(keep); got != keep {
+			t.Errorf("ScrubSecrets(%q) altered non-secret input: %q", keep, got)
+		}
+	}
+}

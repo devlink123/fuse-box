@@ -42,6 +42,16 @@ type OrchestratorConfig struct {
 	KernelImagePath          string
 	RootfsImagePath          string
 	ScratchImagePath         string
+	VirtiofsdBin             string
+	WorkspaceHostMount       string
+	VirtioFSSockPath         string
+	VirtioFSTag              string
+	VirtioFSCache            string
+	VirtioFSSandbox          string
+	VsockControlPort         uint32
+	VsockTunnelPort          uint32
+	HostTunnelTarget         string
+	HostTunnelToken          string
 	SimulatedRTT             time.Duration
 }
 
@@ -157,6 +167,14 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		return nil, err
 	}
 
+	var hostTunnelToken string
+	if cfg.HostTunnelTarget != "" {
+		hostTunnelToken = cfg.HostTunnelToken
+		if hostTunnelToken == "" {
+			hostTunnelToken = cfg.AuthToken
+		}
+	}
+
 	inst, err := drv.Start(ctx, SessionSpec{
 		SessionID:                cfg.SessionID,
 		SessionStateDir:          stateDir,
@@ -181,6 +199,16 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		KernelImagePath:          cfg.KernelImagePath,
 		RootfsImagePath:          cfg.RootfsImagePath,
 		ScratchImagePath:         cfg.ScratchImagePath,
+		VirtiofsdBin:             cfg.VirtiofsdBin,
+		WorkspaceHostMount:       cfg.WorkspaceHostMount,
+		VirtioFSSockPath:         cfg.VirtioFSSockPath,
+		VirtioFSTag:              cfg.VirtioFSTag,
+		VirtioFSCache:            cfg.VirtioFSCache,
+		VirtioFSSandbox:          cfg.VirtioFSSandbox,
+		VsockControlPort:         cfg.VsockControlPort,
+		VsockTunnelPort:          cfg.VsockTunnelPort,
+		HostTunnelTarget:         cfg.HostTunnelTarget,
+		HostTunnelToken:          hostTunnelToken,
 	})
 	if err != nil {
 		_ = mnt.Unmount()

@@ -133,6 +133,29 @@ func TestLiveFUSEMountReadWriteCaseRenameAndLargeGuard(t *testing.T) {
 		t.Fatalf("expected windowed ReadAt at offset 4096 to succeed, n=%d, err=%v", n, err)
 	}
 
+	// 5b. Once a sequential slurp trips the guard, retries/continuation at or
+	// beyond the guard threshold on the SAME handle keep returning EFBIG.
+	sf, err := os.Open(filepath.Join(mountDir, "wave.bin"))
+	if err != nil {
+		t.Fatalf("Open wave.bin (sequential): %v", err)
+	}
+	seqBuf := make([]byte, 4096)
+	var seqErr error
+	for i := 0; i < 64 && seqErr == nil; i++ {
+		_, seqErr = sf.Read(seqBuf)
+	}
+	if !errors.Is(seqErr, syscall.EFBIG) {
+		_ = sf.Close()
+		t.Fatalf("expected sequential Read loop to trip EFBIG, got %v", seqErr)
+	}
+	for _, retryOff := range []int64{32 * 1024, 32 * 1024, 48 * 1024} {
+		if _, rerr := sf.ReadAt(seqBuf, retryOff); !errors.Is(rerr, syscall.EFBIG) {
+			_ = sf.Close()
+			t.Fatalf("expected EFBIG retry at off=%d after guard tripped, got %v", retryOff, rerr)
+		}
+	}
+	_ = sf.Close()
+
 	// 6. Synthetic /proc files materialized from HostMetrics.
 	cpuinfo, err := os.ReadFile(filepath.Join(vprocDir, "proc", "cpuinfo"))
 	if err != nil || !bytes.Contains(cpuinfo, []byte("processor")) {

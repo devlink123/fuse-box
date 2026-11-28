@@ -3,10 +3,27 @@ package pathmap
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/devlink123/fuse-box/internal/protocol"
 )
+
+// countFoldEntries counts directory entries in dir whose names equal name ignoring case.
+func countFoldEntries(t *testing.T, dir, name string) int {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, e := range entries {
+		if strings.EqualFold(e.Name(), name) {
+			n++
+		}
+	}
+	return n
+}
 
 func TestMapperWindowsSemanticsAndConfinement(t *testing.T) {
 	root := t.TempDir()
@@ -76,7 +93,9 @@ func TestMapperWindowsSemanticsAndConfinement(t *testing.T) {
 		t.Fatalf("expected exact case lookup to succeed, got %q, %v", realName, err)
 	}
 	// Simulate pre-existing dual-case collision on case-sensitive disk.
-	if err := os.WriteFile(filepath.Join(root, "a.cs"), []byte("class a {}"), 0644); err == nil {
+	// On a case-insensitive host filesystem (NTFS/APFS default) writing a.cs just overwrites A.cs, so the
+	// dual-file state only exists when two distinct entries are really on disk.
+	if err := os.WriteFile(filepath.Join(root, "a.cs"), []byte("class a {}"), 0644); err == nil && countFoldEntries(t, root, "a.cs") == 2 {
 		if _, err := m.CheckCaseCollision(root, "A.cs", false); err == nil {
 			t.Fatalf("expected EEXIST when both A.cs and a.cs exist in same dir")
 		} else if rpcErr := protocol.AsRPCError(err); rpcErr.Errno != protocol.ErrnoEXIST {

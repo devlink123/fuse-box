@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,6 +42,12 @@ type openHandle struct {
 	hostPath string
 	file     *os.File
 	writable bool
+	// appendMode is true when the guest requested "append". The OS file is
+	// deliberately opened WITHOUT os.O_APPEND (Go's (*os.File).WriteAt rejects
+	// O_APPEND files); fs.write_at emulates append by seeking to EOF under mu.
+	appendMode bool
+	// mu serializes the seek-to-end + write sequence for append handles.
+	mu sync.Mutex
 }
 
 type managedProc struct {
@@ -51,7 +56,10 @@ type managedProc struct {
 	sessionID   string
 	command     string
 	cwd         string
-	cmd         *exec.Cmd
+	pid         int
+	process     *os.Process
+	guard       *procGuard // Windows Job Object; nil on Unix or when job assignment failed
+	pty         ptySession // nil in pipe mode
 	stdin       io.WriteCloser
 	startedAtNs int64
 
@@ -256,7 +264,7 @@ func (a *Agent) cleanupSession(s *sessionState) {
 		running := p.running
 		p.mu.Unlock()
 		if running {
-			_ = terminateProcessTree(p.cmd, "SIGKILL", true)
+			_ = p.terminate("SIGKILL", true)
 		}
 	}
 	for _, c := range conns {
@@ -276,6 +284,7 @@ func (a *Agent) capabilities() protocol.Capabilities {
 		LargeFileGuardBytes: a.cfg.LargeFileGuardBytes,
 		MaxExecOutputBytes:  a.cfg.MaxExecOutputBytes,
 		SupportedShells:     supportedHostShells(),
+		SupportsPTY:         ptySupported(),
 	}
 }
 
@@ -439,6 +448,8 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		return a.handleExecSignal(ctx, sess, env)
 	case protocol.MethodExecList:
 		return a.handleExecList(ctx, sess, env)
+	case protocol.MethodExecResize:
+		return a.handleExecResize(ctx, sess, env)
 
 	// TCP Port Relay RPCs.
 	case protocol.MethodNetOpen:

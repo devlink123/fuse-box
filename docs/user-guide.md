@@ -167,6 +167,20 @@ sudo SIZE_MB=512 ./scripts/build-firecracker-rootfs.sh ./dist ./dist/fusebox-roo
 - `fusebox-sandbox` stages `vmlinux`, read-only `rootfs.ext4`, and an ephemeral per-session writable `scratch.ext4` into the `jailer` chroot and executes guest commands over `AF_VSOCK` port `5000`.
 - Starting Firecracker without `jailer` is refused unless `--fc-allow-unjailed` is explicitly passed for local debugging.
 
+#### Zero-NIC mode: `vsock` bridges + `virtiofsd` (KVM hosts)
+
+Firecracker microVMs never get a network interface (`network-interfaces` is always empty). Instead, the host bridges everything over `AF_VSOCK`:
+
+| Channel | Default vsock port | Direction | Purpose |
+|---|---|---|---|
+| Exec RPC | `5000` | host -> guest | `fusebox-guest-agent` runs commands inside the microVM. |
+| Control socket | `5001` | guest -> host | Guest `/opt/fusebox/run/ctrl.sock` is relayed to the host `ctrl.sock`, so `proxy-bash` works with no NIC. |
+| Authenticating tunnel | `5002` | guest -> host | Guest loopback TCP (e.g. `127.0.0.1:8765`) is relayed to the host, which injects the Bearer token. The guest never holds `FUSEBOX_TOKEN`. |
+
+- Enable the guest side with `fusebox-guest-agent` flags: `--bridge-control` (or `--control-sock PATH` / `--control-vsock-port N`) for the control socket, and `--tunnel-listen 127.0.0.1:8765 [--tunnel-vsock-port N]` for the tunnel. With no flags it only serves exec on port `5000`.
+- Optionally export `/workspace` through a host-side `virtiofsd` share instead of a guest FUSE mount by setting `SessionSpec.VirtiofsdBin` / `SessionSpec.WorkspaceHostMount` (library-level options in `internal/sandbox`; there is no `fusebox-sandbox` CLI flag for them yet). `Instance.Stop` tears down the vsock bridges, `virtiofsd`, and its socket.
+- Needs `/dev/kvm`, `firecracker`, `jailer`, and (for the share) a `virtiofsd` binary on the host. Verified by unit tests only; a live KVM run needs bare-metal or nested virtualization.
+
 ---
 
 ## 5. CLI Reference
@@ -184,6 +198,21 @@ sudo SIZE_MB=512 ./scripts/build-firecracker-rootfs.sh ./dist ./dist/fusebox-roo
 | `--windows-semantics` | `false` (auto `true` on Windows) | Enforce NTFS reserved names, illegal chars, and case-insensitivity on POSIX hosts. |
 | `--filter-system-files` | `true` | Hide `desktop.ini` and `Thumbs.db` from `fs.list_dir` responses. |
 | `--simulated-rtt` | `0` | Inject artificial round-trip delay (e.g. `100ms`) for WAN relay testing. |
+| `--approval-mode` | `auto` | Channel for `RequireApproval` operations (hardware flashing such as `openocd`/`esptool.py`, deletions when `require_delete_approval` is set): `deny`, `tty`, `webhook`, `desktop`, `command`, or `auto` (webhook if a URL is set > `--approval-command` > interactive terminal when stdin is a TTY > deny). Fails closed. |
+| `--approval-timeout` | `1m` | Per-prompt timeout; expiry denies. |
+| `--approval-webhook-url` | `""` (`$FUSEBOX_APPROVAL_WEBHOOK_URL`) | HTTP(S) endpoint that receives approval requests and returns the decision. |
+| `--approval-webhook-token` | `""` (`$FUSEBOX_APPROVAL_WEBHOOK_TOKEN`) | Bearer token sent to the webhook. |
+| `--approval-webhook-secret` | `""` (`$FUSEBOX_APPROVAL_WEBHOOK_SECRET`) | HMAC-SHA256 secret for the `X-Fusebox-Signature` header. |
+| `--approval-command` | `""` | Custom approval helper executable (request JSON on stdin; exit `0` approves). Never run through a shell. |
+
+Approval prompts are scrubbed first: host paths are normalized to `/workspace` and secrets are redacted. Example:
+
+```bash
+./dist/fusebox-agent serve --root ./proj \
+  --approval-mode webhook \
+  --approval-webhook-url https://approvals.example.com/fusebox \
+  --approval-webhook-secret "$HMAC_SECRET"
+```
 
 ### 5.2 `fusebox-agent audit-export`
 
@@ -235,6 +264,34 @@ Use `fusebox-fused` directly when integrating with an external sandbox manager:
 Inside your custom sandbox, bind-mount `/mnt/fusebox/workspace` to `/workspace`, `/mnt/fusebox/run` read-only to `/opt/fusebox/run`, prepend the `proxy-bash` shim directory to `PATH`, and export:
 - `FUSEBOX_WORKSPACE=/workspace`
 - `FUSEBOX_CONTROL_SOCK=/opt/fusebox/run/ctrl.sock`
+
+### 5.5 Interactive PTY / TUI Mode (`proxy-bash --pty`)
+
+By default `proxy-bash` uses fast pipe mode (separate stdout/stderr) so agent automation is unaffected. Interactive tools get a real host pseudo-terminal (`exec.start` with `pty: {rows, cols, term}`; Linux/macOS `/dev/ptmx`, Windows ConPTY) in three cases:
+
+- A known interactive tool (`gdb`, `lldb`, `dlv`, `vim`, `htop`, `less`, `psql`, ...) is run while **both** stdin and stdout are terminals.
+- You force it with `proxy-bash --pty -c '...'` or `FUSEBOX_FORCE_PTY=1`.
+- You run bare `proxy-bash` on a terminal inside `/workspace`, which opens an interactive host `bash -i`.
+
+```bash
+proxy-bash --pty -c 'gdb ./build/firmware.elf'   # debugger on the host, TTY in the sandbox
+FUSEBOX_FORCE_PTY=1 proxy-bash -c 'node inspect app.js'
+```
+
+The local terminal is switched to raw mode, keystrokes are streamed as stdin, window changes are forwarded as `exec.resize`, and `Ctrl-C` interrupts the host process tree. PTY output is merged (stdout and stderr are not separate) and still passes through the same host-path/secret scrubbing and policy checks.
+
+### 5.6 Track B: Rust Guest Daemon (`rust/`)
+
+`rust/` holds drop-in Rust (`fuser` + `tokio`) builds of `fusebox-fused` and `proxy-bash` that speak the same wire protocol as the Go binaries and work against the unmodified Go `fusebox-agent`. Use them in memory-constrained sandboxes; they accept the same flags and `ctrl.sock` traffic is interchangeable with the Go versions.
+
+```bash
+cd rust && cargo build --release        # target/release/{fusebox-fused,proxy-bash}
+FUSEBOX_TOKEN=... ./target/release/fusebox-fused \
+  --server ws://100.64.0.10:8765/v1/tunnel --mount /workspace \
+  --control-sock /opt/fusebox/run/ctrl.sock --vproc-dir /tmp/fusebox-vproc
+```
+
+Requires Rust 1.75+; at runtime `/dev/fuse` and `fusermount3`. See [`rust/README.md`](../rust/README.md) for the architecture and the footprint table.
 
 ---
 
@@ -387,6 +444,10 @@ ORDER BY ts_unix_ms DESC;
 # Full unit + live /dev/fuse + Linux namespace/seccomp/netns E2E test suite
 go test -v -race -count=1 ./...
 
+# Track B (Rust guest daemon): format + workspace tests, incl. live Go<->Rust /dev/fuse interop
+cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+cargo test --manifest-path rust/Cargo.toml --workspace
+
 # Relay latency benchmark at 0ms, 100ms, and 200ms simulated WAN RTT
 ./dist/fusebox-bench --files 40
 ```
@@ -401,5 +462,5 @@ go test -v -race -count=1 ./...
 | `HTTP 401` on `fusebox-sandbox` startup | Missing or mismatched `FUSEBOX_TOKEN` | Ensure identical `FUSEBOX_TOKEN` on both `fusebox-agent` and `fusebox-sandbox`. |
 | `EFBIG (file too large)` when reading a file in `/workspace` | File exceeds 1 MiB unwindowed sequential slurp guard | Inspect or slice the file via a pushed-down command (`python3`, `head`, `dd`, `rg`) instead of reading the entire file over FUSE. |
 | `ESTALE (stale file handle)` on file save | File was modified concurrently on the Host PC since the agent last read it | Re-read `/workspace/<file>` to refresh cached `mtime_ns` and re-apply the edit. |
-| `EACCES: command requires interactive approval` | Command matched a `require_approval: true` template (e.g., `openocd`, `dfu-util`, `esptool.py`) without an attached `ApprovalFunc` | Run hardware flashing manually on the Host PC or wire an `ApprovalFunc` in custom host integrations. |
+| `EACCES: command requires interactive approval` | Command matched a `require_approval: true` template (e.g., `openocd`, `dfu-util`, `esptool.py`) and the approval channel denied it (no TTY, no webhook, timeout, or operator said no) | Start `fusebox-agent` with `--approval-mode tty` (interactive terminal), or `--approval-mode webhook --approval-webhook-url ...`; see section 5.1. |
 | `SyncClaudeGlobalDir` conflict error | Both host `~/.claude/<file>` and sandbox copy changed during the same session | Reconcile the conflicting file manually or use a clean `--state-dir` / omit `--claude-dir`. |

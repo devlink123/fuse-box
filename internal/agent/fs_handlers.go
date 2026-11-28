@@ -237,6 +237,10 @@ func (a *Agent) handleFSOpen(ctx context.Context, sess *sessionState, env *proto
 		return nil, err
 	}
 	osFlags, writable := parseOpenFlags(req.Flags)
+	// Go's (*os.File).WriteAt fails on O_APPEND files, so strip the flag and
+	// emulate append semantics per-handle in handleFSWriteAt.
+	appendMode := osFlags&os.O_APPEND != 0
+	osFlags &^= os.O_APPEND
 	if writable && a.cfg.Mapper.IsReadOnly() {
 		return nil, protocol.NewErrnoError(protocol.ErrnoACCES, "workspace is mounted read-only")
 	}
@@ -287,6 +291,8 @@ func (a *Agent) handleFSOpen(ctx context.Context, sess *sessionState, env *proto
 		hostPath: hostPath,
 		file:     f,
 		writable: writable,
+
+		appendMode: appendMode,
 	}
 	sess.mu.Unlock()
 
@@ -619,7 +625,23 @@ func (a *Agent) handleFSWriteAt(_ context.Context, sess *sessionState, env *prot
 	if !h.writable {
 		return nil, protocol.NewErrnoError(protocol.ErrnoACCES, "handle is read-only")
 	}
-	n, wErr := h.file.WriteAt(req.Data, req.Offset)
+	var (
+		n    int
+		wErr error
+	)
+	if h.appendMode {
+		// True append semantics regardless of the (possibly stale) offset the
+		// FUSE client supplied.
+		h.mu.Lock()
+		if _, sErr := h.file.Seek(0, io.SeekEnd); sErr != nil {
+			h.mu.Unlock()
+			return nil, protocol.ClassifyOSError(sErr)
+		}
+		n, wErr = h.file.Write(req.Data)
+		h.mu.Unlock()
+	} else {
+		n, wErr = h.file.WriteAt(req.Data, req.Offset)
+	}
 	if wErr != nil {
 		return nil, protocol.ClassifyOSError(wErr)
 	}

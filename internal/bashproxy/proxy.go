@@ -35,6 +35,8 @@ type Runner struct {
 	ControlSock    string
 	WorkspaceMount string
 	RealBash       string
+	// ForcePTY runs every pushed-down command attached to a host pseudo-terminal (FUSEBOX_FORCE_PTY=1).
+	ForcePTY bool
 }
 
 func NewRunnerFromEnv() *Runner {
@@ -57,25 +59,37 @@ func NewRunnerFromEnv() *Runner {
 		ControlSock:    os.Getenv(EnvControlSock),
 		WorkspaceMount: ws,
 		RealBash:       realBash,
+		ForcePTY:       envForcesPTY(os.Environ()),
 	}
 }
 
 // RunEntrypoint handles invocation as either bash/sh (-c / script) or a PATH-prepended tool shim (git, rg, ps, uname, etc.).
+//
+// Interactive invocations (bare `bash`, `-i`, debuggers/TUIs/REPLs) with a terminal on stdin and stdout run on
+// the host inside a PTY; `--pty` or FUSEBOX_FORCE_PTY=1 forces PTY mode. Everything else keeps pipe mode with
+// separate stdout/stderr.
 func (r *Runner) RunEntrypoint(argv0 string, args []string, cwd string, env []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	invokedAs := NormalizeCommandBinary(argv0)
+	isShell := invokedAs == "bash" || invokedAs == "sh" || invokedAs == "proxy-bash"
+
+	forcePTY := r.ForcePTY || envForcesPTY(env)
+	if isShell {
+		var flagged bool
+		args, flagged = stripPTYFlags(args)
+		forcePTY = forcePTY || flagged
+	}
+	inv := newInvocation(forcePTY, stdin, stdout)
 
 	// If no control socket is configured, fall back cleanly to local bash.
 	if r.ControlSock == "" {
 		return r.execLocalBash(args, cwd, env, stdin, stdout, stderr)
 	}
 
-	switch invokedAs {
-	case "bash", "sh", "proxy-bash":
-		return r.runAsShell(args, cwd, env, stdin, stdout, stderr)
-	default:
-		// Invoked as a direct PATH shim (e.g. "git", "rg", "prettier", "ps", "kill", "uname", "python3").
-		return r.runShimTool(invokedAs, args, cwd, env, stdin, stdout, stderr)
+	if isShell {
+		return r.runAsShell(args, cwd, env, inv, stdout, stderr)
 	}
+	// Invoked as a direct PATH shim (e.g. "git", "rg", "prettier", "ps", "kill", "uname", "python3").
+	return r.runShimTool(invokedAs, args, cwd, env, inv, stdout, stderr)
 }
 
 type parsedShellArgs struct {
@@ -189,7 +203,7 @@ func buildScriptInvocation(flagArgs, scriptAndArgs []string) parsedShellArgs {
 	}
 }
 
-func (r *Runner) runAsShell(args []string, cwd string, env []string, stdin io.Reader, stdout, stderr io.Writer) int {
+func (r *Runner) runAsShell(args []string, cwd string, env []string, inv *invocation, stdout, stderr io.Writer) int {
 	parsed := parseShellArgs(args)
 	if parsed.syntaxErr != "" {
 		fmt.Fprintln(stderr, parsed.syntaxErr)
@@ -198,18 +212,34 @@ func (r *Runner) runAsShell(args []string, cwd string, env []string, stdin io.Re
 
 	commandStr := parsed.commandStr
 	if !parsed.hasCmd {
-		// Interactive or stdin-fed bash: read script from stdin if non-empty.
-		b, err := io.ReadAll(stdin)
+		if inv.interactiveTTY() || inv.forcePTY {
+			return r.runInteractiveShell(args, cwd, env, inv, stdout, stderr)
+		}
+		// Stdin-fed bash: read script from stdin if non-empty.
+		if inv.stdin == nil {
+			return 0
+		}
+		b, err := io.ReadAll(inv.stdin)
 		if err != nil || len(strings.TrimSpace(string(b))) == 0 {
 			return 0
 		}
 		commandStr = string(b)
 	}
 
-	return r.executeWithDirectives(commandStr, parsed.shellDirectives, args, parsed.hasCmd, cwd, env, stdout, stderr)
+	return r.executeWithDirectives(commandStr, parsed.shellDirectives, args, parsed.hasCmd, cwd, env, inv, hasInteractiveShellFlag(args), stdout, stderr)
 }
 
-func (r *Runner) runShimTool(tool string, args []string, cwd string, env []string, _ io.Reader, stdout, stderr io.Writer) int {
+// runInteractiveShell opens a host login-less interactive bash in a PTY when the cwd is inside the workspace,
+// otherwise an interactive local shell on the guest terminal.
+func (r *Runner) runInteractiveShell(args []string, cwd string, env []string, inv *invocation, stdout, stderr io.Writer) int {
+	vCwd, inside := r.guestDirToVirtual(cwd)
+	if !inside {
+		return r.execLocalBash(args, cwd, env, inv.stdin, stdout, stderr)
+	}
+	return r.execRemotePTY("bash -i", nil, vCwd, env, inv, stdout, stderr)
+}
+
+func (r *Runner) runShimTool(tool string, args []string, cwd string, env []string, inv *invocation, stdout, stderr io.Writer) int {
 	if isSystemVirtTool(tool) {
 		snap, err := r.fetchSnapshot()
 		if err == nil {
@@ -231,14 +261,18 @@ func (r *Runner) runShimTool(tool string, args []string, cwd string, env []strin
 	if !inside {
 		vCwd = "/"
 	}
-	return r.execRemote(fullCmd, append([]string{tool}, args...), vCwd, env, stdout, stderr)
+	argv := append([]string{tool}, args...)
+	if inv.wantsPTY(argv, false) {
+		return r.execRemotePTY(fullCmd, argv, vCwd, env, inv, stdout, stderr)
+	}
+	return r.execRemote(fullCmd, argv, vCwd, env, stdout, stderr)
 }
 
 func (r *Runner) ExecuteCommandString(commandStr, cwd string, env []string, stdout, stderr io.Writer) int {
-	return r.executeWithDirectives(commandStr, nil, nil, false, cwd, env, stdout, stderr)
+	return r.executeWithDirectives(commandStr, nil, nil, false, cwd, env, nil, false, stdout, stderr)
 }
 
-func (r *Runner) executeWithDirectives(commandStr string, directives []string, origArgs []string, fromArgs bool, cwd string, env []string, stdout, stderr io.Writer) int {
+func (r *Runner) executeWithDirectives(commandStr string, directives []string, origArgs []string, fromArgs bool, cwd string, env []string, inv *invocation, interactiveHint bool, stdout, stderr io.Writer) int {
 	trimmed := strings.TrimSpace(commandStr)
 	if trimmed == "" {
 		return 0
@@ -262,16 +296,21 @@ func (r *Runner) executeWithDirectives(commandStr string, directives []string, o
 
 	vCwd, insideWorkspace := r.guestDirToVirtual(cwd)
 	shouldPush := insideWorkspace || strings.Contains(trimmed, r.WorkspaceMount) || leadingToolchainNeedsPushDown(trimmed)
+	usePTY := inv.wantsPTY(simpleFields(trimmed), interactiveHint)
 
 	if !shouldPush {
+		var localStdin io.Reader = strings.NewReader("")
+		if usePTY && inv.stdin != nil {
+			localStdin = inv.stdin
+		}
 		if fromArgs && len(origArgs) > 0 {
-			return r.execLocalBash(origArgs, cwd, env, strings.NewReader(""), stdout, stderr)
+			return r.execLocalBash(origArgs, cwd, env, localStdin, stdout, stderr)
 		}
 		localCmd := commandStr
 		if len(directives) > 0 {
 			localCmd = strings.Join(append(append([]string{}, directives...), commandStr), "\n")
 		}
-		return r.execLocalBash([]string{"-c", localCmd}, cwd, env, strings.NewReader(""), stdout, stderr)
+		return r.execLocalBash([]string{"-c", localCmd}, cwd, env, localStdin, stdout, stderr)
 	}
 	if !insideWorkspace {
 		vCwd = "/"
@@ -280,6 +319,9 @@ func (r *Runner) executeWithDirectives(commandStr string, directives []string, o
 	remoteCmd := commandStr
 	if len(directives) > 0 && (hasComplexShellSyntax(trimmed) || hasNonErrexitDirective(directives)) {
 		remoteCmd = strings.Join(append(append([]string{}, directives...), commandStr), "\n")
+	}
+	if usePTY {
+		return r.execRemotePTY(remoteCmd, nil, vCwd, env, inv, stdout, stderr)
 	}
 	return r.execRemote(remoteCmd, nil, vCwd, env, stdout, stderr)
 }

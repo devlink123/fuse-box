@@ -21,7 +21,11 @@ var (
 	reKnownTokens = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,})`)
 	reURLUserInfo = regexp.MustCompile(`(https?://[^/\s:@]+:)([^@\s/]+)(@)`)
 	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:access_token|auth_token|id_token|refresh_token|token|api_key|apikey|secret|password|passwd|client_secret|sig|signature)=)([^&\s"'#]+)`)
-	reEnvSecret   = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL|ACCESS_KEY)[A-Z0-9_]*\s*=\s*)([^\s"'&/?#;]+|"[^"]*"|'[^']*')`)
+	// reEnvSecretB64 covers secret-named assignments whose whole value is base64 (A-Za-z0-9+/=), e.g.
+	// AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY. Anchoring on a value delimiter keeps
+	// path-like values (".../backup_x.json") on the narrower reEnvSecret rule that stops at '/'.
+	reEnvSecretB64 = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL|ACCESS_KEY)[A-Z0-9_]*\s*=\s*)[A-Za-z0-9+/=]{16,}([\s"'&?#;]|$)`)
+	reEnvSecret    = regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|CREDENTIAL|ACCESS_KEY)[A-Z0-9_]*\s*=\s*)([^\s"'&/?#;]+|"[^"]*"|'[^']*')`)
 )
 
 // ScrubSecrets redacts token/credential values while keeping variable, query, or header names visible.
@@ -33,6 +37,7 @@ func ScrubSecrets(s string) string {
 	s = reKnownTokens.ReplaceAllString(s, "[REDACTED]")
 	s = reURLUserInfo.ReplaceAllString(s, "${1}[REDACTED]${3}")
 	s = reQuerySecret.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reEnvSecretB64.ReplaceAllString(s, "${1}[REDACTED]${2}")
 	s = reEnvSecret.ReplaceAllString(s, "${1}[REDACTED]")
 	return s
 }

@@ -77,6 +77,7 @@ const (
 	MethodExecStdin  = "exec.stdin"
 	MethodExecSignal = "exec.signal"
 	MethodExecList   = "exec.list"
+	MethodExecResize = "exec.resize"
 	MethodExecOutput = "exec.output"
 	MethodExecExit   = "exec.exit"
 
@@ -156,6 +157,7 @@ type Capabilities struct {
 	LargeFileGuardBytes int64    `json:"large_file_guard_bytes"`
 	MaxExecOutputBytes  int      `json:"max_exec_output_bytes"`
 	SupportedShells     []string `json:"supported_shells"`
+	SupportsPTY         bool     `json:"supports_pty,omitempty"`
 }
 
 type HostMetrics struct {
@@ -374,6 +376,15 @@ type ExecStartRequest struct {
 	Env       map[string]string `json:"env,omitempty"`
 	Shell     string            `json:"shell,omitempty"` // auto, bash, pwsh, none
 	TimeoutMs int64             `json:"timeout_ms,omitempty"`
+	PTY       *PTYOptions       `json:"pty,omitempty"`
+}
+
+// PTYOptions requests an interactive pseudo-terminal (Unix /dev/ptmx or Windows ConPTY) for exec.start.
+// In PTY mode stdout and stderr are merged into a single "stdout" exec.output stream.
+type PTYOptions struct {
+	Rows uint16 `json:"rows"`
+	Cols uint16 `json:"cols"`
+	Term string `json:"term,omitempty"`
 }
 
 type ExecStartResponse struct {
@@ -383,7 +394,18 @@ type ExecStartResponse struct {
 	StartedAtNs int64  `json:"started_at_ns"`
 	AlreadyDone bool   `json:"already_done,omitempty"`
 	ExitCode    int    `json:"exit_code,omitempty"`
+	// PTY reports whether a pseudo-terminal was actually attached (false when the host fell back to pipes).
+	PTY bool `json:"pty,omitempty"`
 }
+
+// ExecResizeRequest is accepted both as a fire-and-forget notification and as an RPC call.
+type ExecResizeRequest struct {
+	ExecID string `json:"exec_id"`
+	Rows   uint16 `json:"rows"`
+	Cols   uint16 `json:"cols"`
+}
+
+type ExecResizeParams = ExecResizeRequest
 
 type ExecStatusRequest struct {
 	ExecID         string `json:"exec_id,omitempty"`

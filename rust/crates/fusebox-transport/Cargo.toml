@@ -1,0 +1,22 @@
+[package]
+name = "fusebox-transport"
+description = "Multiplexed JSON-RPC 2.0 WebSocket tunnel client (Fuse-Box v1) with reconnect and TCP relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Enables `wss://` (rustls + webpki roots). Off by default to keep the guest binary small and
+# free of C build dependencies.
+tls = ["tokio-tungstenite/rustls-tls-webpki-roots"]
+
+[dependencies]
+fusebox-protocol.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true

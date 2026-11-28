@@ -217,3 +217,123 @@ func TestAgentAtomicWriteOptimisticCheckExecIdempotencyAndPortForward(t *testing
 		t.Fatalf("unexpected port-forward response: %q", string(body))
 	}
 }
+
+func TestAgentFSOpenAppendWriteAt(t *testing.T) {
+	root := t.TempDir()
+	mapper, err := pathmap.NewMapper(pathmap.Config{
+		WorkspacePrefix:  "/workspace",
+		HostRoot:         root,
+		WindowsSemantics: true,
+		CaseSensitive:    false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(Config{
+		ListenAddr:          "127.0.0.1:0",
+		AuthToken:           "tok-append",
+		Mapper:              mapper,
+		LargeFileGuardBytes: 4096,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := ag.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	client := transport.NewClient(transport.ClientConfig{
+		URL:       "ws://" + addr + protocol.TunnelPath,
+		AuthToken: "tok-append",
+	})
+	if err := client.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ctx := context.Background()
+	var openResp protocol.SessionOpenResponse
+	if err := client.Call(ctx, "sess-app", "", protocol.MethodSessionOpen, protocol.SessionOpenRequest{
+		SessionID:      "sess-app",
+		ClientVersion:  "test",
+		WorkspaceMount: "/workspace",
+	}, &openResp); err != nil {
+		t.Fatalf("session.open: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "log.txt"), []byte("base|"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var op protocol.OpenResponse
+	if err := client.Call(ctx, "sess-app", "", protocol.MethodFSOpen, protocol.OpenRequest{
+		Path:  "/log.txt",
+		Flags: "rdwr|append",
+	}, &op); err != nil {
+		t.Fatalf("fs.open rdwr|append: %v", err)
+	}
+
+	// Offsets are intentionally stale/bogus: append semantics must win and
+	// WriteAt on an O_APPEND file must not surface as EIO.
+	for i, chunk := range []string{"one|", "two|"} {
+		var wr protocol.WriteAtResponse
+		if err := client.Call(ctx, "sess-app", "", protocol.MethodFSWriteAt, protocol.WriteAtRequest{
+			HandleID: op.HandleID,
+			Offset:   int64(i), // stale offset
+			Data:     []byte(chunk),
+		}, &wr); err != nil {
+			t.Fatalf("fs.write_at append chunk %d: %v", i, err)
+		}
+		if wr.Written != len(chunk) {
+			t.Fatalf("written=%d want %d", wr.Written, len(chunk))
+		}
+	}
+
+	// rdwr handle can still read back through ReadAt.
+	var rd protocol.ReadAtResponse
+	if err := client.Call(ctx, "sess-app", "", protocol.MethodFSReadAt, protocol.ReadAtRequest{
+		HandleID: op.HandleID,
+		Offset:   0,
+		Length:   64,
+	}, &rd); err != nil {
+		t.Fatalf("fs.read_at: %v", err)
+	}
+	if string(rd.Data) != "base|one|two|" {
+		t.Fatalf("read_at via rdwr|append handle = %q", rd.Data)
+	}
+
+	if err := client.Call(ctx, "sess-app", "", protocol.MethodFSClose, protocol.HandleRequest{HandleID: op.HandleID}, nil); err != nil {
+		t.Fatalf("fs.close: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root, "log.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "base|one|two|" {
+		t.Fatalf("file content = %q, want %q", got, "base|one|two|")
+	}
+
+	// A plain rdwr handle still honours explicit offsets (non-append path).
+	var op2 protocol.OpenResponse
+	if err := client.Call(ctx, "sess-app", "", protocol.MethodFSOpen, protocol.OpenRequest{
+		Path:  "/log.txt",
+		Flags: "rdwr",
+	}, &op2); err != nil {
+		t.Fatalf("fs.open rdwr: %v", err)
+	}
+	var wr2 protocol.WriteAtResponse
+	if err := client.Call(ctx, "sess-app", "", protocol.MethodFSWriteAt, protocol.WriteAtRequest{
+		HandleID: op2.HandleID,
+		Offset:   0,
+		Data:     []byte("BASE"),
+	}, &wr2); err != nil {
+		t.Fatalf("fs.write_at rdwr: %v", err)
+	}
+	_ = client.Call(ctx, "sess-app", "", protocol.MethodFSClose, protocol.HandleRequest{HandleID: op2.HandleID}, nil)
+	got, _ = os.ReadFile(filepath.Join(root, "log.txt"))
+	if string(got) != "BASE|one|two|" {
+		t.Fatalf("non-append write_at content = %q", got)
+	}
+}
