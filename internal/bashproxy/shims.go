@@ -1,0 +1,36 @@
+package bashproxy
+
+import (
+	"os"
+	"path/filepath"
+)
+
+// DefaultShimNames lists commands placed at the front of sandbox PATH so tools, git, formatters,
+// and system-info queries cannot bypass proxy-bash even when spawned without a shell.
+var DefaultShimNames = []string{
+	"bash", "sh",
+	"git", "rg", "dotnet", "npm", "pnpm", "yarn",
+	"prettier", "eslint", "clang-format",
+	"openocd", "xsdb", "dfu-util", "pyocd",
+	"uname", "ps", "kill", "df", "free", "nproc", "hostname", "whoami", "id", "date",
+	"top", "htop",
+}
+
+// PopulateShimDir creates symlinks to proxyBashBinary for all DefaultShimNames inside shimDir.
+func PopulateShimDir(shimDir, proxyBashBinary string) error {
+	if err := os.MkdirAll(shimDir, 0755); err != nil {
+		return err
+	}
+	absBin, err := filepath.Abs(proxyBashBinary)
+	if err != nil {
+		return err
+	}
+	for _, name := range DefaultShimNames {
+		dst := filepath.Join(shimDir, name)
+		_ = os.Remove(dst)
+		if err := os.Symlink(absBin, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}

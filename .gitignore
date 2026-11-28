@@ -1,0 +1,10 @@
+/.bin/
+/bin/
+/dist/
+*.exe
+*.db
+*.db-shm
+*.db-wal
+*.test
+*.out
+.fusebox.tmp.*
