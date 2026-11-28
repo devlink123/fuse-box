@@ -98,14 +98,16 @@ func WriteOCISeccompProfile(dstPath string) error {
 					"mount", "umount2", "pivot_root", "ptrace", "kexec_load", "kexec_file_load",
 					"reboot", "swapon", "swapoff", "init_module", "finit_module", "delete_module",
 					"io_uring_setup", "io_uring_enter", "io_uring_register",
+					"open_tree", "move_mount", "fsopen", "fsconfig", "fsmount", "fspick",
+					"mount_setattr", "open_tree_attr",
 				},
-				"action": "SCMP_ACT_ERRNO",
+				"action":   "SCMP_ACT_ERRNO",
 				"errnoRet": 1,
 			},
 			{
 				// Block socket(AF_VSOCK, ...) to prevent container-to-host vsock escape (Kiri security boundary).
-				"names":  []string{"socket"},
-				"action": "SCMP_ACT_ERRNO",
+				"names":    []string{"socket"},
+				"action":   "SCMP_ACT_ERRNO",
 				"errnoRet": 97, // EAFNOSUPPORT
 				"args": []map[string]any{
 					{"index": 0, "value": 40, "op": "SCMP_CMP_EQ"},

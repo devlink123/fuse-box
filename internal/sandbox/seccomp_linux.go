@@ -42,7 +42,8 @@ func bpfJump(code uint16, k uint32, jt, jf uint8) syscall.SockFilter {
 }
 
 // InstallSandboxSeccomp locks down privilege escalation and blocks dangerous container-escape syscalls
-// including mount/umount2, pivot_root, ptrace, kexec, io_uring_*, and socket(AF_VSOCK, ...).
+// including mount/umount2, the new mount API (fsopen/fsmount/move_mount/open_tree/...), pivot_root,
+// ptrace, kexec, io_uring_*, and socket(AF_VSOCK, ...).
 func InstallSandboxSeccomp() error {
 	if _, _, errno := syscall.RawSyscall6(syscall.SYS_PRCTL, prSetNoNewPrivs, 1, 0, 0, 0, 0); errno != 0 {
 		return fmt.Errorf("prctl(PR_SET_NO_NEW_PRIVS): %v", errno)
@@ -69,11 +70,22 @@ func InstallSandboxSeccomp() error {
 			168, // swapoff
 			169, // reboot
 			175, // init_module
+			176, // delete_module
 			313, // finit_module
 			246, // kexec_load
+			320, // kexec_file_load
 			425, // io_uring_setup
 			426, // io_uring_enter
 			427, // io_uring_register
+			// New Linux mount API (util-linux mount(8) on 5.2+ uses these instead of mount(2)).
+			428, // open_tree
+			429, // move_mount
+			430, // fsopen
+			431, // fsconfig
+			432, // fsmount
+			433, // fspick
+			442, // mount_setattr
+			467, // open_tree_attr
 		}
 	case "arm64":
 		expectedArch = auditArchAArch64
@@ -88,11 +100,22 @@ func InstallSandboxSeccomp() error {
 			225, // swapoff
 			142, // reboot
 			105, // init_module
+			106, // delete_module
 			273, // finit_module
 			104, // kexec_load
+			294, // kexec_file_load
 			425, // io_uring_setup
 			426, // io_uring_enter
 			427, // io_uring_register
+			// New Linux mount API (numbers are architecture-generic in this range).
+			428, // open_tree
+			429, // move_mount
+			430, // fsopen
+			431, // fsconfig
+			432, // fsmount
+			433, // fspick
+			442, // mount_setattr
+			467, // open_tree_attr
 		}
 	default:
 		return nil

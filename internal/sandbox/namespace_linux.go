@@ -18,19 +18,19 @@ import (
 const envSandboxInitPayload = "FUSEBOX_INTERNAL_NS_INIT"
 
 type nsInitPayload struct {
-	RootfsDir      string            `json:"rootfs_dir"`
-	FUSEMountDir   string            `json:"fuse_mount_dir"`
-	VProcDir       string            `json:"vproc_dir"`
-	ShimDir        string            `json:"shim_dir"`
-	ControlSock    string            `json:"control_sock"`
-	HomeDir        string            `json:"home_dir"`
-	TmpDir         string            `json:"tmp_dir"`
-	GuestWorkspace string            `json:"guest_workspace"`
-	Hostname       string            `json:"hostname"`
-	Cwd            string            `json:"cwd"`
-	Command        []string          `json:"command"`
-	Env            []string          `json:"env"`
-	EnableSeccomp  bool              `json:"enable_seccomp"`
+	RootfsDir      string   `json:"rootfs_dir"`
+	FUSEMountDir   string   `json:"fuse_mount_dir"`
+	VProcDir       string   `json:"vproc_dir"`
+	ShimDir        string   `json:"shim_dir"`
+	ControlSock    string   `json:"control_sock"`
+	HomeDir        string   `json:"home_dir"`
+	TmpDir         string   `json:"tmp_dir"`
+	GuestWorkspace string   `json:"guest_workspace"`
+	Hostname       string   `json:"hostname"`
+	Cwd            string   `json:"cwd"`
+	Command        []string `json:"command"`
+	Env            []string `json:"env"`
+	EnableSeccomp  bool     `json:"enable_seccomp"`
 }
 
 // RunSandboxInitIfRequested intercepts the internal namespace-init re-exec entrypoint when FUSEBOX_INTERNAL_NS_INIT is set.
@@ -51,6 +51,17 @@ func RunSandboxInitIfRequested() {
 		fmt.Fprintf(os.Stderr, "fusebox-ns-init: %v\n", err)
 		os.Exit(125)
 	}
+}
+
+// remountReadonly remounts an existing bind mount read-only. The error is fatal:
+// a writable host /usr or /etc inside the sandbox would let the guest tamper with
+// any host files the mapped UID can write.
+func remountReadonly(dst string) error {
+	flags := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | syscall.MS_RDONLY | syscall.MS_REC)
+	if err := syscall.Mount("", dst, "", flags, ""); err != nil {
+		return fmt.Errorf("remount %s read-only: %w", dst, err)
+	}
+	return nil
 }
 
 func setupNamespaceRootAndExec(cfg nsInitPayload) error {
@@ -94,7 +105,9 @@ func setupNamespaceRootAndExec(cfg nsInitPayload) error {
 			return fmt.Errorf("bind %s: %w", sysDir, err)
 		}
 		// Remount read-only so sandbox cannot tamper with OS binaries or /etc.
-		_ = syscall.Mount("", dst, "", syscall.MS_BIND|syscall.MS_REMOUNT|syscall.MS_RDONLY|syscall.MS_REC, "")
+		if err := remountReadonly(dst); err != nil {
+			return err
+		}
 	}
 
 	// 4. Bind minimal safe /dev nodes (/dev/null, /dev/zero, /dev/random, /dev/urandom) — NO host block/serial/fuse devices!
@@ -125,7 +138,9 @@ func setupNamespaceRootAndExec(cfg nsInitPayload) error {
 			dstV := filepath.Join(procRoot, vfile)
 			if _, sErr := os.Stat(srcV); sErr == nil {
 				if _, dErr := os.Stat(dstV); dErr == nil {
-					_ = syscall.Mount(srcV, dstV, "", syscall.MS_BIND, "")
+					if err := syscall.Mount(srcV, dstV, "", syscall.MS_BIND, ""); err == nil {
+						_ = remountReadonly(dstV)
+					}
 				}
 			}
 		}
@@ -137,7 +152,9 @@ func setupNamespaceRootAndExec(cfg nsInitPayload) error {
 		if _, err := os.Stat(srcSys); err == nil {
 			dstSys := filepath.Join(newRoot, "sys")
 			_ = os.MkdirAll(dstSys, 0755)
-			_ = syscall.Mount(srcSys, dstSys, "", syscall.MS_BIND|syscall.MS_REC, "")
+			if err := syscall.Mount(srcSys, dstSys, "", syscall.MS_BIND|syscall.MS_REC, ""); err == nil {
+				_ = remountReadonly(dstSys)
+			}
 		}
 	}
 
@@ -158,6 +175,9 @@ func setupNamespaceRootAndExec(cfg nsInitPayload) error {
 		if err := syscall.Mount(cfg.ShimDir, shimsDst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
 			return fmt.Errorf("bind shims: %w", err)
 		}
+		if err := remountReadonly(shimsDst); err != nil {
+			return err
+		}
 	}
 	if cfg.ControlSock != "" {
 		sockDirHost := filepath.Dir(cfg.ControlSock)
@@ -165,6 +185,9 @@ func setupNamespaceRootAndExec(cfg nsInitPayload) error {
 		_ = os.MkdirAll(sockDstDir, 0755)
 		if err := syscall.Mount(sockDirHost, sockDstDir, "", syscall.MS_BIND, ""); err != nil {
 			return fmt.Errorf("bind control sock dir: %w", err)
+		}
+		if err := remountReadonly(sockDstDir); err != nil {
+			return err
 		}
 	}
 

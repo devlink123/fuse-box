@@ -165,9 +165,104 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 	if !strings.Contains(joined, "--cap-drop ALL") || !strings.Contains(joined, "no-new-privileges") {
 		t.Fatalf("missing OCI hardening flags: %s", joined)
 	}
+	seccompBody, err := os.ReadFile(seccompPath)
+	if err != nil {
+		t.Fatalf("read oci seccomp: %v", err)
+	}
+	for _, name := range []string{"fsopen", "fsmount", "move_mount", "open_tree", "mount_setattr"} {
+		if !strings.Contains(string(seccompBody), name) {
+			t.Fatalf("OCI seccomp profile missing %q: %s", name, seccompBody)
+		}
+	}
 
 	fcCfg, jailerArgs := BuildFirecrackerConfig(spec)
 	if fcCfg.Vsock == nil || fcCfg.Vsock.GuestCID != 3 || len(jailerArgs) == 0 {
 		t.Fatalf("unexpected Firecracker config: %+v, jailer=%v", fcCfg, jailerArgs)
+	}
+}
+
+func TestNamespaceSeccompBlocksNewMountAPI(t *testing.T) {
+	stateDir := t.TempDir()
+	wsDir := filepath.Join(stateDir, "fake_fuse_ws")
+	vprocDir := filepath.Join(stateDir, "vproc")
+	if err := os.MkdirAll(wsDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := vproc.MaterializeOverlay(vprocDir, protocol.HostMetrics{Hostname: "seccomp-host", CPUCores: 2, TotalMemBytes: 1 << 30}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	inst, err := NewNamespaceDriver().Start(context.Background(), SessionSpec{
+		SessionID:       "ns-seccomp-mount-api",
+		SessionStateDir: stateDir,
+		FUSEMountDir:    wsDir,
+		VProcDir:        vprocDir,
+		GuestWorkspace:  "/workspace",
+		HostMetrics:     protocol.HostMetrics{Hostname: "seccomp-host"},
+		EnableSeccomp:   true,
+	})
+	if err != nil {
+		t.Fatalf("NamespaceDriver.Start: %v", err)
+	}
+	defer inst.Stop(context.Background())
+
+	// util-linux mount(8) on Linux 5.2+ uses fsopen/fsmount/move_mount, not mount(2).
+	// A filter that only denies mount(2) therefore fails to block bind-mounts over /etc.
+	script := `
+set +e
+mkdir -p /tmp/mntprobe
+mount -t tmpfs tmpfs /tmp/mntprobe 2>/tmp/merr
+if [ $? -eq 0 ]; then echo "MOUNT_TMPFS_ALLOWED"; exit 1; fi
+echo "MOUNT_TMPFS_DENIED"
+
+mount --bind /tmp /etc 2>/tmp/berr
+if [ $? -eq 0 ]; then echo "BIND_OVER_ETC_ALLOWED"; exit 1; fi
+echo "BIND_OVER_ETC_DENIED"
+
+if [ -w /etc ] || [ -w /usr ]; then echo "SYSROOT_WRITABLE"; exit 1; fi
+echo "SYSROOT_READONLY"
+
+python3 - <<'PY'
+import ctypes, sys
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.syscall.restype = ctypes.c_long
+
+def fail_closed(name, nr, *args):
+    rest = list(args) + (5 - len(args)) * [0]
+    ret = libc.syscall(ctypes.c_long(nr), *rest)
+    err = ctypes.get_errno()
+    # EPERM (1) is the seccomp errno return; ENOSYS (38) is acceptable on kernels
+    # that lack a later syscall such as open_tree_attr.
+    if ret >= 0:
+        print(f"{name}_ALLOWED ret={ret}")
+        sys.exit(1)
+    if err not in (1, 38):
+        print(f"{name}_UNEXPECTED errno={err} ret={ret}")
+        sys.exit(1)
+    print(f"{name}_DENIED errno={err}")
+
+fail_closed("legacy_mount", 165, b"tmpfs", b"/tmp", b"tmpfs", 0, 0)
+fail_closed("fsopen", 430, b"tmpfs", 0)
+fail_closed("open_tree", 428, -100, b"/", 0)
+fail_closed("move_mount", 429, -1, b"", -1, b"/tmp", 0)
+fail_closed("kexec_file_load", 320, -1, -1, 0, 0, 0)
+print("NEW_MOUNT_API_BLOCKED")
+PY
+`
+	var stdout, stderr bytes.Buffer
+	rc, err := inst.Exec(context.Background(), ExecRequest{
+		Command: []string{"/usr/bin/bash", "-c", script},
+		Cwd:     "/workspace",
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	})
+	if err != nil || rc != 0 {
+		t.Fatalf("expected new mount API to be blocked: rc=%d err=%v\nSTDOUT:\n%s\nSTDERR:\n%s", rc, err, stdout.String(), stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"MOUNT_TMPFS_DENIED", "BIND_OVER_ETC_DENIED", "SYSROOT_READONLY", "NEW_MOUNT_API_BLOCKED"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s\nSTDERR:\n%s", want, out, stderr.String())
+		}
 	}
 }
