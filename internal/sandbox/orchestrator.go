@@ -89,7 +89,8 @@ func SelectDriver(name, ociRuntime string) (Driver, error) {
 }
 
 // SelectDriverWithSocket resolves a sandbox driver name.
-// Empty or "auto" probes runtimes in priority order: kiri -> docker -> podman -> namespace.
+// Empty or "auto" probes runtimes in order: docker -> kiri -> podman -> namespace.
+// Firecracker is explicit-only (--driver firecracker).
 func SelectDriverWithSocket(name, ociRuntime, ociSocket string) (Driver, string, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "auto":

@@ -9,12 +9,12 @@ This guide walks through building, configuring, running, auditing, and troublesh
 - **Build Machine**: Go `1.22+` (`CGO_ENABLED=0` static builds; no C compiler or SQLite C headers required).
 - **Cloud Sandbox Host**:
   - Linux kernel `5.15+` (`6.x` recommended) with `/dev/fuse` enabled.
-  - For `--driver namespace` (default): unprivileged user namespaces enabled (`kernel.unprivileged_userns_clone=1`) or `CAP_SYS_ADMIN`, plus `python3`/`bash` on the base host rootfs.
+  - For `--driver namespace` (also the `--driver auto` fallback): unprivileged user namespaces enabled (`kernel.unprivileged_userns_clone=1`) or `CAP_SYS_ADMIN`, plus `python3`/`bash` on the base host rootfs.
   - For `--driver kiri` / `docker` / `podman`: Kiri (`kiri` CLI or `~/.kiri/run/docker.sock` / `KIRI_SOCKET`), Docker, or Podman installed.
   - For `--driver firecracker`: `/dev/kvm`, `firecracker`, `jailer`, `mkfs.ext4`, a Linux `vmlinux` kernel image, and a rootfs built via `scripts/build-firecracker-rootfs.sh`.
 - **User Local PC (`fusebox-agent`)**:
   - Windows 10/11 (Git Bash or PowerShell 7 recommended), macOS, or Linux.
-  - Private network connectivity between the Cloud Host and User PC (e.g., **Tailscale**, **WireGuard**, SSH reverse tunnel, or a TLS `wss://` relay).
+  - Private network connectivity between the Cloud Host and User PC (e.g., **WireGuard**, **ZeroTier**, SSH reverse tunnel, or a TLS `wss://` relay).
 
 ---
 
@@ -74,7 +74,7 @@ $env:FUSEBOX_TOKEN = "<your-shared-token>"
   --audit-db .\fusebox-audit.db
 ```
 
-> **Security Tip**: Always bind `--listen` to `127.0.0.1` (when using SSH/TLS reverse tunnels) or your private Tailscale/WireGuard interface IP (`100.x.y.z`), never `0.0.0.0` on an untrusted LAN.
+> **Security Tip**: Always bind `--listen` to `127.0.0.1` (when using SSH/TLS reverse tunnels) or your private WireGuard/ZeroTier/LAN interface IP, never `0.0.0.0` on an untrusted network. `FUSEBOX_TOKEN` is required. Public-internet client IPs are denied even with a valid token unless you add them via `allowed_sources` / `--allow-source`.
 
 ### Step 3: Launch an Isolated Cloud Session on the Linux Server
 
@@ -108,13 +108,13 @@ Inside that sandboxed shell:
 - `git status` and `rg TODO` execute directly on your local PC via `proxy-bash` push-down.
 - `cat /proc/cpuinfo` and `free -h` reflect your local PC's CPU model and RAM.
 - `ps aux` shows **only** processes started within this session (mapped to virtual PIDs `>= 2000`).
-- Outbound internet connections (`curl https://1.1.1.1`) and unforwarded host ports fail immediately (`ENETUNREACH` / `ECONNREFUSED`), while forwarded ports (`127.0.0.1:5173`) tunnel cleanly to your PC's `127.0.0.1:5173`.
+- Outbound internet connections (`curl https://1.1.1.1`) and unforwarded host ports fail immediately (`ENETUNREACH` / `ECONNREFUSED`), while forwarded ports (`127.0.0.1:5173`) tunnel cleanly to your PC's `127.0.0.1:5173`. `--forward 5173:5173` works from LAN / WireGuard / ZeroTier peers with the default policy (token still required); you do not need `--allow-all-local-ports` for that setup.
 
 ---
 
 ## 4. Choosing & Configuring Sandbox Backends
 
-### 4.1 Linux Namespace Backend (`--driver namespace`, Default)
+### 4.1 Linux Namespace Backend (`--driver namespace`)
 
 Best for fast startup (`< 100 ms`) on Linux cloud VMs without requiring Docker or `/dev/kvm`:
 - Isolates `user`, `net`, `cgroup`, `mnt`, `pid`, `uts`, and `ipc` namespaces.
@@ -189,13 +189,14 @@ Firecracker microVMs never get a network interface (`network-interfaces` is alwa
 
 | Flag | Default | Description |
 |---|---|---|
-| `--listen` | `127.0.0.1:8765` | TCP address to bind WebSocket server (`/v1/tunnel`). |
+| `--listen` | `127.0.0.1:8765` | TCP address to bind WebSocket server (`/v1/tunnel`). Use a WireGuard/ZeroTier/LAN interface IP for overlay access; do not bind `0.0.0.0` on an untrusted network. |
 | `--root` | `.` | Host project directory confined and mapped to guest `/workspace`. |
 | `--token` | `$FUSEBOX_TOKEN` | Shared Bearer token required on WebSocket handshake (startup refuses empty token unless `--allow-insecure-no-token` is set). |
 | `--allow-insecure-no-token` | `false` | Opt-out permitting unauthenticated local debugging without `--token` / `$FUSEBOX_TOKEN`. |
 | `--policy` | `""` | Path to YAML security policy file (uses built-in defaults when omitted). |
 | `--strict-policy` | `false` | Require every pushed-down command to match `allowed_templates` and block inline eval (`python3 -c`, `node -e`). |
-| `--allow-all-local-ports` | `false` | Permit `--forward` tunneling to any localhost TCP port instead of policy `allowed_ports`. |
+| `--allow-all-local-ports` | `false` | Permit `--forward` tunneling to any localhost TCP port, ignoring `allowed_ports`. Does not admit public-internet sources. |
+| `--allow-source` | repeatable | Extra CIDR or IP allowed to open the tunnel (in addition to the LAN/private default). |
 | `--disable-session-home-isolation` | `false` | Opt-out of isolating per-session host `HOME` / `USERPROFILE` / `APPDATA` / `TMP` on pushed-down commands. |
 | `--disable-pkg-guard` | `false` | Opt-out allowing `pip --user` and global `npm`/`pnpm`/`yarn`/`bun` installs during `task` phase. |
 | `--audit-db` | `""` | SQLite database file path for real-time WAL audit logging. |
@@ -244,7 +245,7 @@ Plaintext `ws://` is allowed silently for loopback, allowed with a warning when 
 
 | Flag | Default | Description |
 |---|---|---|
-| `--driver` | `auto` | Sandbox backend: `auto` (probes `kiri -> docker -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. **Production / daily use targets `kiri`, `docker`, `podman`, or `firecracker`**; `namespace` is primarily intended for automated testing, CI, and containerless fallback (fixed `CLONE_NEWNET` without external internet egress). See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
+| `--driver` | `auto` | Sandbox backend: `auto` (probes `docker -> kiri -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. **Production / daily use targets `kiri`, `docker`, `podman`, or `firecracker`**; `namespace` is primarily intended for automated testing, CI, and containerless fallback (fixed `CLONE_NEWNET` without external internet egress). See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
 | `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). Mutually exclusive with `--listen`. |
 | `--listen` | `""` | Reverse-connect mode: listen on `ADDR` (e.g. `0.0.0.0:8765`) for an outbound `fusebox-agent connect` on `/v1/reverse`. Generates a one-time session token if `--token` is omitted and prints a copy-pasteable `fusebox-agent connect` command. |
 | `--listen-tls` | `true` | Serve `--listen` over TLS (`wss://`). Automatically creates and reuses a persistent self-signed ECDSA cert in `~/.config/fusebox/listen-{cert,key}.pem` unless `--tls-cert`/`--tls-key` are supplied. |
@@ -336,7 +337,94 @@ Requires Rust 1.75+; at runtime `/dev/fuse` and `fusermount3`. See [`rust/README
 
 ## 6. Security Policy Configuration (`--policy`)
 
-Create a `policy.yaml` file and pass `--policy ./policy.yaml` to `fusebox-agent serve`:
+Create a `policy.yaml` file and pass `--policy ./policy.yaml` to `fusebox-agent serve`.
+
+### 6.1 How to allow a port or a source
+
+Defaults (no `policy.yaml` needed for a typical LAN / WireGuard / ZeroTier setup):
+
+- `FUSEBOX_TOKEN` is still required.
+- Tunnel clients from loopback, RFC1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local, IPv6 ULA (`fc00::/7`), and CGNAT/overlay `100.64.0.0/10` are allowed.
+- Those peers may `--forward` any **localhost** TCP port on the host PC (`127.0.0.1` / `::1`). Non-loopback dial targets stay denied.
+- Public-internet client IPs are denied (HTTP 403) even with a valid token.
+
+```mermaid
+flowchart TD
+  conn[WebSocket connect] --> token{"FUSEBOX_TOKEN valid?"}
+  token -->|no| unauth["401 unauthorized"]
+  token -->|yes| src{"Source IP is LAN/private or allowed_sources?"}
+  src -->|no| forbid["403 forbidden"]
+  src -->|yes| up[Tunnel up]
+  net["net.open host:port"] --> dest{"Destination is loopback?"}
+  dest -->|no| denynet["EACCES"]
+  dest -->|yes| src2{"Peer source allowed?"}
+  src2 -->|no| denynet
+  src2 -->|yes| allports{"allow_all_local_ports?"}
+  allports -->|yes| allow["Allow forward"]
+  allports -->|no| listed{"allowed_ports non-empty?"}
+  listed -->|no| allow
+  listed -->|yes| inlist{"port in allowed_ports?"}
+  inlist -->|yes| allow
+  inlist -->|no| denynet
+```
+
+The handshake checks the token first, then the client IP. Port forwards only dial loopback on the host PC, and an empty `allowed_ports` list means "any localhost port for an already-allowed (LAN) peer." A non-empty `allowed_ports` list is a whitelist for every peer.
+
+**Allow extra ports** (restrict the LAN default to a whitelist — typical Vite/MCP ports):
+
+```yaml
+allowed_ports:
+  - 3000
+  - 3333
+  - 5173
+  - 8080
+```
+
+**Allow an extra source** (public jump host, TLS relay, or a one-off WAN IP) without turning on all ports for the world:
+
+```yaml
+allowed_sources:
+  - "203.0.113.10/32"
+allowed_ports:
+  - 5173
+```
+
+Equivalent flags (no file):
+
+```bash
+./dist/fusebox-agent serve \
+  --listen 10.8.0.2:8765 \
+  --root /path/to/project \
+  --allow-source 203.0.113.10/32
+```
+
+**Allow any localhost port** for peers that can already connect (overrides a whitelist):
+
+```yaml
+allow_all_local_ports: true
+```
+
+or `--allow-all-local-ports`. This does **not** admit public-internet sources.
+
+**Turn off the LAN default** (only loopback plus `allowed_sources`):
+
+```yaml
+allow_lan_sources: false
+allowed_sources:
+  - "10.8.0.0/24"
+```
+
+To allow *any* IPv4 source (still requires `FUSEBOX_TOKEN`; still do not bind `0.0.0.0` on an untrusted network):
+
+```yaml
+allowed_sources:
+  - "0.0.0.0/0"
+  - "::/0"
+```
+
+### 6.2 Full `policy.yaml` example
+
+Pass the file as `--policy ./policy.yaml`:
 
 ```yaml
 # Require every pushed-down command to match an entry in allowed_templates.
@@ -387,7 +475,12 @@ exec_venue:
   isolate_session_home: true
   allow_global_pkg_install: false
 
+# LAN/private/overlay sources are allowed by default. Public IPs need an explicit CIDR.
+allow_lan_sources: true
+allowed_sources: []
 # Restrict which Host PC localhost TCP ports can be dialed via --forward.
+# Empty allowed_ports + LAN source = any localhost port (typical --forward 5173:5173).
+# A non-empty list is a whitelist for every allowed peer.
 allow_all_local_ports: false
 allowed_ports:
   - 3000
@@ -515,6 +608,7 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 |---|---|---|
 | `mount FUSE ... fusermount: fuse device not found` | `/dev/fuse` missing on cloud host or container | Load `fuse` kernel module (`modprobe fuse`) or expose `/dev/fuse` to the outer host VM. |
 | `HTTP 401` on `fusebox-sandbox` startup | Missing or mismatched `FUSEBOX_TOKEN` | Ensure identical `FUSEBOX_TOKEN` on both `fusebox-agent` and `fusebox-sandbox`. |
+| `HTTP 403` on `fusebox-sandbox` startup | Client IP is not loopback/LAN/overlay and is not in `allowed_sources` | Connect over WireGuard/ZeroTier/LAN, bind `--listen` to that interface IP, or add `--allow-source CIDR` / `allowed_sources` in `policy.yaml`. Do not bind `0.0.0.0` on an untrusted network. |
 | `EFBIG (file too large)` when reading a file in `/workspace` | File exceeds 1 MiB unwindowed sequential slurp guard | Inspect or slice the file via a pushed-down command (`python3`, `head`, `dd`, `rg`) instead of reading the entire file over FUSE. |
 | `ESTALE (stale file handle)` on file save | File was modified concurrently on the Host PC since the agent last read it | Re-read `/workspace/<file>` to refresh cached `mtime_ns` and re-apply the edit. |
 | `EACCES: command requires interactive approval` | Command matched a `require_approval: true` template (e.g., `openocd`, `dfu-util`, `esptool.py`) and the approval channel denied it (no TTY, no webhook, timeout, or operator said no) | Start `fusebox-agent` with `--approval-mode tty` (interactive terminal), or `--approval-mode webhook --approval-webhook-url ...`; see section 5.1. |

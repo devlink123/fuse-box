@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/gorilla/websocket"
 )
@@ -29,6 +30,9 @@ type ServerConfig struct {
 	MaxMessageBytes int64
 	MaxConnections  int
 	OnPeer          func(peer *Peer, req *http.Request)
+	// AllowSource is checked after token auth. nil uses the LAN/private default
+	// (RFC1918, loopback, link-local, ULA, 100.64.0.0/10) and denies public IPs.
+	AllowSource func(r *http.Request) bool
 }
 
 // Server accepts authenticated multiplexed WebSocket tunnel connections on the user's PC.
@@ -151,9 +155,20 @@ func checkBearerAuth(r *http.Request, expected string) bool {
 	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
+func (s *Server) sourceAllowed(r *http.Request) bool {
+	if s.cfg.AllowSource != nil {
+		return s.cfg.AllowSource(r)
+	}
+	return policy.IsPrivateLAN(policy.IPFromRemoteAddr(r.RemoteAddr))
+}
+
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	if !s.checkAuth(r) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if !s.sourceAllowed(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	s.mu.Lock()

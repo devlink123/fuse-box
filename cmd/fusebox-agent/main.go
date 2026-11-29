@@ -15,6 +15,14 @@ import (
 	"github.com/devlink123/fuse-box/internal/policy"
 )
 
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "audit-export" {
 		runAuditExport(os.Args[2:])
@@ -32,14 +40,16 @@ func main() {
 	var listen string
 	var allowInsecureNoToken bool
 	if mode == "serve" {
-		fs.StringVar(&listen, "listen", "127.0.0.1:8765", "Address to listen on (bind tunnel/Tailscale IP only)")
+		fs.StringVar(&listen, "listen", "127.0.0.1:8765", "TCP address to bind (loopback by default; use a WireGuard/ZeroTier/LAN interface IP for overlay access — not 0.0.0.0 on untrusted networks)")
 		fs.BoolVar(&allowInsecureNoToken, "allow-insecure-no-token", false, "Allow running without --token / FUSEBOX_TOKEN (unsafe; local debugging only)")
 	}
 	root := fs.String("root", ".", "Host project root directory mapped to /workspace")
 	token := fs.String("token", os.Getenv("FUSEBOX_TOKEN"), "Shared tunnel Bearer authentication token")
 	policyFile := fs.String("policy", "", "Optional YAML policy configuration file")
 	strictPolicy := fs.Bool("strict-policy", false, "Require every pushed-down command to match allowed_templates and block inline eval")
-	allowAllLocalPorts := fs.Bool("allow-all-local-ports", false, "Allow forwarding to any localhost TCP port instead of policy allowed_ports")
+	allowAllLocalPorts := fs.Bool("allow-all-local-ports", false, "Allow forwarding to any localhost TCP port, ignoring policy allowed_ports (source IP policy still applies)")
+	var allowSources stringList
+	fs.Var(&allowSources, "allow-source", "Extra CIDR or IP allowed to open the tunnel (repeatable). Private/LAN/overlay sources are already allowed by default")
 	disableSessionHome := fs.Bool("disable-session-home-isolation", false, "Do not isolate pushed-down HOME/USERPROFILE/TMP per session")
 	disablePkgGuard := fs.Bool("disable-pkg-guard", false, "Allow pip --user and global npm/pnpm/yarn/bun installs during task phase")
 	auditDB := fs.String("audit-db", "", "Optional SQLite file path for real-time operation audit log")
@@ -98,6 +108,14 @@ func main() {
 	}
 	if *allowAllLocalPorts {
 		polCfg.AllowAllLocalPorts = true
+	}
+	if len(allowSources) > 0 {
+		for _, spec := range allowSources {
+			if _, pErr := policy.ParseSourceCIDR(spec); pErr != nil {
+				log.Fatalf("invalid --allow-source %q: %v", spec, pErr)
+			}
+		}
+		polCfg.AllowedSources = append(append([]string(nil), polCfg.AllowedSources...), allowSources...)
 	}
 	if *disablePkgGuard {
 		polCfg.ExecVenue.AllowGlobalPkgInstall = true

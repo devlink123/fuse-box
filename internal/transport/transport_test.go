@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -152,4 +153,62 @@ func TestReconnectAndExpiry(t *testing.T) {
 		t.Fatalf("expected ENOTCONN on expired mount, got %v", err)
 	}
 	_ = reconnectCount.Load()
+}
+
+func TestTunnelSourceFilterAndTokenStillRequired(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		AuthToken:  "lan-token",
+	})
+	req := httptest.NewRequest(http.MethodGet, protocol.TunnelPath, nil)
+	req.RemoteAddr = "8.8.8.8:4444"
+	if srv.sourceAllowed(req) {
+		t.Fatal("public internet source must be denied by default")
+	}
+	req.RemoteAddr = "10.8.0.2:4444"
+	if !srv.sourceAllowed(req) {
+		t.Fatal("RFC1918 source must be allowed by default")
+	}
+	req.RemoteAddr = "100.64.0.10:8765"
+	if !srv.sourceAllowed(req) {
+		t.Fatal("100.64.0.0/10 overlay source must be allowed by default")
+	}
+	req.RemoteAddr = "127.0.0.1:9"
+	if !srv.sourceAllowed(req) {
+		t.Fatal("loopback source must be allowed by default")
+	}
+
+	addr, err := srv.Start()
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+
+	noTok := NewClient(ClientConfig{
+		URL:       "ws://" + addr + protocol.TunnelPath,
+		AuthToken: "",
+	})
+	if err := noTok.Connect(context.Background()); err == nil {
+		t.Fatal("expected missing token to be rejected")
+	}
+
+	denySrv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		AuthToken:  "lan-token",
+		AllowSource: func(_ *http.Request) bool {
+			return false
+		},
+	})
+	denyAddr, err := denySrv.Start()
+	if err != nil {
+		t.Fatalf("start deny server: %v", err)
+	}
+	defer denySrv.Close()
+	denied := NewClient(ClientConfig{
+		URL:       "ws://" + denyAddr + protocol.TunnelPath,
+		AuthToken: "lan-token",
+	})
+	if err := denied.Connect(context.Background()); err == nil {
+		t.Fatal("expected valid token from a disallowed source to be rejected")
+	}
 }

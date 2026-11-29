@@ -2,6 +2,8 @@
 
 `fuse-box` is a remote FUSE workspace mapper, push-down execution proxy, and isolated cloud sandbox runtime for running unmodified cloud coding agents (such as Claude Code) against a developer's local PC without full repository mirroring.
 
+Licensed under the [MIT License](LICENSE). Copyright (c) 2026 Wei Wan.
+
 ---
 
 ## Documentation
@@ -23,7 +25,7 @@
    - **`fusebox-fused`**: Runs **outside** the untrusted agent process boundary, mounting `/workspace` via `/dev/fuse` (`go-fuse/v2`). Implements single-RTT `open_read`/`write_all` for small files, a 1 MiB unwindowed large-file slurp guard (`EFBIG`), pre-write optimistic `mtime` checks (`ESTALE`), monotonic-clock attribute/directory/negative caching, and synthetic Linux `/proc` + `/sys` overlays populated from the user's PC metrics.
    - **`proxy-bash`**: Drop-in shell and `PATH` shim (`bash`, `sh`, `git`, `rg`, `dotnet`, `npm`, `prettier`, `ps`, `kill`, `uname`, `df`, `free`, `nproc`, `date`, etc.). Routes metadata/toolchain/hardware commands (`git`, `rg`, builds, Python/Node scripts) to the Host PC at process granularity while virtualizing system info and mapping session-only Virtual PIDs (`vPID`).
    - **Pluggable Sandbox Drivers (`internal/sandbox`)**:
-     - `namespace` (default on Linux): Persistent per-session `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWCGROUP` isolation + per-exec `CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC` + `pivot_root` + `SCM_RIGHTS` in-netns TCP port forwarding + portable `~/.claude` whitelist sync + BPF `seccomp` filter (blocking legacy and Linux 5.2+ mount APIs, `ptrace`, `kexec`, `io_uring_*`, and `socket(AF_VSOCK, ...)`).
+     - `namespace` (auto fallback when Docker/Kiri/Podman are not installed): Persistent per-session `CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWCGROUP` isolation + per-exec `CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC` + `pivot_root` + `SCM_RIGHTS` in-netns TCP port forwarding + portable `~/.claude` whitelist sync + BPF `seccomp` filter (blocking legacy and Linux 5.2+ mount APIs, `ptrace`, `kexec`, `io_uring_*`, and `socket(AF_VSOCK, ...)`). `--driver auto` probes `docker -> kiri -> podman -> namespace`. Firecracker (`--driver firecracker`) stays explicit.
      - `oci` (`kiri`, `docker`, `podman`): Launches hardened containers via **Kiri** (`kiri` CLI or `~/.kiri/run/docker.sock` / `KIRI_SOCKET`), Docker, or Podman with `--network none`, `--userns`, `--read-only` rootfs, `--cap-drop=ALL`, `no-new-privileges`, custom seccomp profile, cgroup limits, and bind-mounted `/workspace` + `:ro` control socket directory.
      - `firecracker`: Jailed per-session microVM (`BuildFirecrackerLaunch` + `jailer`), read-only `rootfs.ext4` + ephemeral writable `scratch.ext4`, and `AF_VSOCK` guest execution daemon (`fusebox-guest-agent` + [`scripts/build-firecracker-rootfs.sh`](scripts/build-firecracker-rootfs.sh)).
 2. **Multiplexed Tunnel Layer (`internal/transport`, `internal/protocol`)**:
@@ -65,6 +67,8 @@ export FUSEBOX_TOKEN="replace-with-strong-random-token"
   --root /path/to/your/project \
   --audit-db ./fusebox-audit.db
 ```
+
+`--listen` defaults to loopback. For WireGuard / ZeroTier / LAN, bind the **interface IP** (for example `10.8.0.2:8765`), not `0.0.0.0` on an untrusted network. `FUSEBOX_TOKEN` is always required. Private/LAN/overlay client IPs are allowed by default; public-internet sources are denied unless you add them in `policy.yaml` (`allowed_sources`) or with `--allow-source`. Typical `--forward 5173:5173` works from those LAN/VPN peers without `--allow-all-local-ports`. See [`docs/user-guide.md`](docs/user-guide.md) section 6.
 
 ### 2. Run Cloud Code Inside an Isolated Sandbox on the Server
 
@@ -134,3 +138,9 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 # Run 0ms / 100ms / 200ms simulated relay RTT benchmark
 go run ./cmd/fusebox-bench --files 40
 ```
+
+---
+
+## License
+
+[MIT](LICENSE) — Copyright (c) 2026 Wei Wan.
