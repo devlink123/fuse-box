@@ -10,7 +10,9 @@ The protocol is intentionally **language-agnostic** so that:
 
 ## 1. Transport & Multiplexing
 
-- **Carrier**: Single long-lived WebSocket (`ws://` on private Tailscale/WireGuard/vsock-bridge networks, or `wss://` over `cc-desk-tunnel` TLS relays), negotiating subprotocol `fusebox.v1` and path `/v1/tunnel`.
+- **Carrier**: Single long-lived WebSocket (`ws://` on loopback or private/LAN/Tailscale/vsock networks, or `wss://` over public networks), negotiating subprotocol `fusebox.v1`:
+  - **Direct mode** (default): `fusebox-sandbox` / `fusebox-fused` dials `fusebox-agent serve` at `/v1/tunnel`.
+  - **Reverse-connect mode**: `fusebox-agent connect` dials `fusebox-sandbox --listen` outbound at `/v1/reverse` (no inbound port or firewall exception needed on the PC). The symmetric `Peer` RPC layer runs identically after upgrade; `fusebox-sandbox --listen` defaults to TLS with a persistent self-signed ECDSA certificate (`~/.config/fusebox/listen-{cert,key}.pem`) pinned via `--server-fingerprint`.
 - **Authentication**: Bearer shared token via `Authorization: Bearer <token>` header (or `X-Fusebox-Token`) verified before upgrading or processing session RPCs.
 - **Framing**: UTF-8 JSON-RPC 2.0 envelopes inside WebSocket Text messages. Binary payloads (file chunks, process `stdin`/`stdout`/`stderr`, TCP relay chunks) are standard base64-encoded strings inside typed fields (`data`) so every frame remains self-describing, debuggable, and compatible with strict text proxies.
 - **Concurrency & Pipelining**: Multiple requests and streams share a single WebSocket concurrently. Long-running `exec` calls never block `fs.stat` or `fs.read_all` requests.

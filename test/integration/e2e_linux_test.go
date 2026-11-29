@@ -5,6 +5,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devlink123/fuse-box/internal/agent"
 	"github.com/devlink123/fuse-box/internal/audit"
@@ -21,6 +23,7 @@ import (
 	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/sandbox"
+	"github.com/devlink123/fuse-box/internal/transport"
 )
 
 func TestMain(m *testing.M) {
@@ -271,5 +274,131 @@ print("E2E_WORKFLOW_ALL_PASSED")
 	}
 	if !sawDeniedFlash {
 		t.Fatalf("expected denied audit entry for unapproved openocd flash")
+	}
+}
+
+func TestEndToEndReverseConnectWithPinnedTLSInsideIsolatedSandbox(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("/dev/fuse unavailable")
+	}
+
+	tmp := t.TempDir()
+	hostProjectDir := filepath.Join(tmp, "host_pc_project")
+	stateRootDir := filepath.Join(tmp, "cloud_sessions")
+	proxyBashBin := filepath.Join(tmp, "bin", "proxy-bash")
+	if err := os.MkdirAll(hostProjectDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostProjectDir, "hello.txt"), []byte("hello-reverse-pc\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if prebuilt := os.Getenv("FUSEBOX_TEST_PROXY_BASH"); prebuilt != "" {
+		proxyBashBin = prebuilt
+	} else {
+		repoRoot, err := filepath.Abs("../..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		buildCmd := exec.Command("go", "build", "-o", proxyBashBin, "./cmd/proxy-bash")
+		buildCmd.Dir = repoRoot
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("build proxy-bash: %v\n%s", err, string(out))
+		}
+	}
+
+	// Start sandbox-side reverse listener with persistent self-signed TLS cert.
+	cert, fp, err := transport.LoadOrCreateListenCert(filepath.Join(tmp, "tls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	revLn, err := transport.NewReverseListener(transport.ReverseListenerConfig{
+		ListenAddr: "127.0.0.1:0",
+		AuthToken:  "e2e-reverse-secret",
+		TLSConfig:  &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revAddr, err := revLn.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revLn.Close()
+
+	// Start Host Agent in reverse-connect mode (no inbound port opened on the PC).
+	mapper, err := pathmap.NewMapper(pathmap.DefaultHostConfig(hostProjectDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	polCfg := policy.DefaultConfig()
+	polCfg.HostRoot = mapper.HostRoot()
+	polCfg.WorkspacePrefix = mapper.WorkspacePrefix()
+	ag, err := agent.New(agent.Config{
+		AuthToken:     "e2e-reverse-secret",
+		Mapper:        mapper,
+		Policy:        policy.NewEngine(polCfg, nil),
+		EnableWatcher: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- ag.Connect(dialCtx, transport.ReverseDialerConfig{
+			URL:      "wss://" + revAddr + protocol.ReversePath,
+			Security: transport.DialSecurity{Fingerprint: fp},
+			Backoffs: []time.Duration{0, 20 * time.Millisecond},
+		})
+	}()
+	defer func() {
+		dialCancel()
+		if err := <-dialDone; err != nil {
+			t.Errorf("agent Connect error: %v", err)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := sandbox.StartManagedSession(ctx, sandbox.OrchestratorConfig{
+		DriverName:      "namespace",
+		StateRootDir:    stateRootDir,
+		SessionID:       "e2e-reverse-01",
+		ReverseAcceptor: revLn,
+		AuthToken:       "e2e-reverse-secret",
+		ProxyBashBin:    proxyBashBin,
+		GuestWorkspace:  "/workspace",
+		EnableSeccomp:   true,
+	})
+	if err != nil {
+		t.Fatalf("StartManagedSession (reverse): %v", err)
+	}
+	defer sess.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc, err := sess.Instance.Exec(ctx, sandbox.ExecRequest{
+		Command: []string{"/usr/bin/python3", "-c", `
+import subprocess
+with open("/workspace/hello.txt") as f:
+    assert f.read() == "hello-reverse-pc\n"
+with open("/workspace/from_sandbox.txt", "w") as f:
+    f.write("reverse-write-ok\n")
+r = subprocess.run(["bash", "-c", "python3 -c 'print(40+2)'"], cwd="/workspace", capture_output=True, text=True)
+assert r.returncode == 0 and "42" in r.stdout, r.stderr
+print("REVERSE_E2E_OK")
+`},
+		Cwd:    "/workspace",
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil || rc != 0 || !strings.Contains(stdout.String(), "REVERSE_E2E_OK") {
+		t.Fatalf("reverse sandbox exec failed (rc=%d err=%v)\nSTDOUT:\n%s\nSTDERR:\n%s", rc, err, stdout.String(), stderr.String())
+	}
+	got, err := os.ReadFile(filepath.Join(hostProjectDir, "from_sandbox.txt"))
+	if err != nil || string(got) != "reverse-write-ok\n" {
+		t.Fatalf("expected from_sandbox.txt on PC, got %q err=%v", string(got), err)
 	}
 }

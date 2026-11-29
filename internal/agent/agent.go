@@ -165,7 +165,11 @@ func New(cfg Config) (*Agent, error) {
 		}
 	}
 	if cfg.SessionHomeBaseDir == "" {
-		cfg.SessionHomeBaseDir = filepath.Join(os.TempDir(), "fusebox-agent-sessions")
+		dirName := "fusebox-agent-sessions"
+		if uid := os.Getuid(); uid >= 0 {
+			dirName = fmt.Sprintf("fusebox-agent-sessions-%d", uid)
+		}
+		cfg.SessionHomeBaseDir = filepath.Join(os.TempDir(), dirName)
 	}
 
 	a := &Agent{
@@ -182,15 +186,7 @@ func New(cfg Config) (*Agent, error) {
 			return a.cfg.Policy.IsSourceAllowed(policy.IPFromRemoteAddr(r.RemoteAddr))
 		},
 		OnPeer: func(peer *transport.Peer, _ *http.Request) {
-			transport.SetPeerHandlers(
-				peer,
-				func(ctx context.Context, env *protocol.Envelope) (any, error) {
-					return a.handleRequest(ctx, peer, env)
-				},
-				func(env *protocol.Envelope) {
-					a.handleNotification(peer, env)
-				},
-			)
+			a.AttachPeer(peer)
 		},
 	})
 
@@ -206,6 +202,33 @@ func New(cfg Config) (*Agent, error) {
 
 func (a *Agent) Start() (string, error) {
 	return a.srv.Start()
+}
+
+// AttachPeer installs the agent's RPC handlers on a tunnel Peer before its read loop starts.
+// It is shared by `serve` (accepted connections) and `connect` (outbound reverse connections).
+func (a *Agent) AttachPeer(peer *transport.Peer) {
+	transport.SetPeerHandlers(
+		peer,
+		func(ctx context.Context, env *protocol.Envelope) (any, error) {
+			return a.handleRequest(ctx, peer, env)
+		},
+		func(env *protocol.Envelope) {
+			a.handleNotification(peer, env)
+		},
+	)
+}
+
+// Connect runs `fusebox-agent connect`: it keeps an outbound tunnel to `fusebox-sandbox --listen`
+// alive until ctx is cancelled (no inbound port is opened on this machine).
+func (a *Agent) Connect(ctx context.Context, cfg transport.ReverseDialerConfig) error {
+	if cfg.AuthToken == "" {
+		cfg.AuthToken = a.cfg.AuthToken
+	}
+	if cfg.SimulatedRTT == 0 {
+		cfg.SimulatedRTT = a.cfg.SimulatedRTT
+	}
+	cfg.Attach = a.AttachPeer
+	return transport.RunReverseDialer(ctx, cfg)
 }
 
 func (a *Agent) Addr() string {

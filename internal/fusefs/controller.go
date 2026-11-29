@@ -31,6 +31,10 @@ type ControllerConfig struct {
 	RetryBackoffs  []time.Duration
 	SimulatedRTT   time.Duration
 	CacheConfig    cache.Config
+	// Acceptor enables reverse-connect mode (fusebox-sandbox --listen): ServerURL is ignored and the
+	// controller waits for fusebox-agent connect to dial in.
+	Acceptor transport.ConnAcceptor
+	Logf     func(format string, args ...any)
 }
 
 type execSubscriber struct {
@@ -131,6 +135,8 @@ func NewController(cfg ControllerConfig) *Controller {
 		AuthToken:     cfg.AuthToken,
 		SimulatedRTT:  cfg.SimulatedRTT,
 		RetryBackoffs: cfg.RetryBackoffs,
+		Acceptor:      cfg.Acceptor,
+		Logf:          cfg.Logf,
 		NotificationHandler: func(env *protocol.Envelope) {
 			c.handleNotification(env)
 		},

@@ -141,6 +141,10 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	if s.cfg.AuthToken == "" {
 		return true
 	}
+	return checkBearerAuth(r, s.cfg.AuthToken)
+}
+
+func checkBearerAuth(r *http.Request, expected string) bool {
 	token := strings.TrimSpace(r.Header.Get("X-Fusebox-Token"))
 	if token == "" {
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -148,7 +152,7 @@ func (s *Server) checkAuth(r *http.Request) bool {
 			token = strings.TrimSpace(auth[7:])
 		}
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AuthToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
 func (s *Server) sourceAllowed(r *http.Request) bool {

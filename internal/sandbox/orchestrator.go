@@ -11,6 +11,7 @@ import (
 
 	"github.com/devlink123/fuse-box/internal/bashproxy"
 	"github.com/devlink123/fuse-box/internal/fusefs"
+	"github.com/devlink123/fuse-box/internal/transport"
 	"github.com/google/uuid"
 )
 
@@ -65,6 +66,9 @@ type OrchestratorConfig struct {
 	DisableAutoMountHostAgents bool
 	HostAgentBinds             []HostAgentBind
 	HostHomeDir                string
+	// ReverseAcceptor (fusebox-sandbox --listen) makes the session wait for fusebox-agent connect
+	// instead of dialing ServerURL.
+	ReverseAcceptor transport.ConnAcceptor
 }
 
 // ManagedSession encapsulates the FUSE mount, Controller, PortForwarder, and Sandbox Instance for one Cloud Code session.
@@ -146,7 +150,11 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		cfg.GuestWorkspace = "/workspace"
 	}
 	if cfg.StateRootDir == "" {
-		cfg.StateRootDir = filepath.Join(os.TempDir(), "fusebox-sessions")
+		dirName := "fusebox-sessions"
+		if uid := os.Getuid(); uid >= 0 {
+			dirName = fmt.Sprintf("fusebox-sessions-%d", uid)
+		}
+		cfg.StateRootDir = filepath.Join(os.TempDir(), dirName)
 	}
 
 	stateDir := filepath.Join(cfg.StateRootDir, cfg.SessionID)
@@ -241,6 +249,10 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		ControlSock:    ctrlSock,
 		VProcDir:       vprocDir,
 		SimulatedRTT:   cfg.SimulatedRTT,
+		Acceptor:       cfg.ReverseAcceptor,
+		Logf: func(format string, args ...any) {
+			log.Printf("fusebox-sandbox: "+format, args...)
+		},
 	})
 	if err := ctrl.Connect(ctx); err != nil {
 		cleanupEarly()

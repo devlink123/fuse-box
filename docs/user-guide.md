@@ -220,7 +220,20 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
   --approval-webhook-secret "$HMAC_SECRET"
 ```
 
-### 5.2 `fusebox-agent audit-export`
+### 5.2 `fusebox-agent connect` (Reverse-Connect Mode)
+
+Use `connect` when the PC is behind NAT or a firewall (including WSL2 NAT mode) and cannot accept inbound connections. All workspace, policy, audit, and approval flags from `serve` apply identically; `--token` / `$FUSEBOX_TOKEN` is always required.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--server` | `$FUSEBOX_SERVER` | Sandbox reverse endpoint printed by `fusebox-sandbox --listen`, e.g. `wss://<vps>:8765/v1/reverse`. |
+| `--server-fingerprint` | `$FUSEBOX_SERVER_FINGERPRINT` | Pin the sandbox leaf TLS certificate SHA-256 (`sha256:<hex>`, printed by `fusebox-sandbox --listen`). Required for self-signed `wss://`. |
+| `--require-tls` | `false` | Refuse plaintext `ws://` even to loopback or private LAN addresses. |
+| `--allow-insecure-ws` | `false` | Opt-out allowing plaintext `ws://` to non-private (public) addresses (unsafe). |
+
+Plaintext `ws://` is allowed silently for loopback, allowed with a warning when every resolved IP (including internal DNS lookups) falls in private/LAN ranges (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `fc00::/7`, `fe80::/10`), and refused for public addresses unless `--allow-insecure-ws` is set.
+
+### 5.3 `fusebox-agent audit-export`
 
 | Flag | Default | Description |
 |---|---|---|
@@ -228,12 +241,15 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
 | `--out` | `fusebox-audit.jsonl` | Destination JSONL file for DuckDB ingestion. |
 | `--print-duckdb-sql` | `true` | Print ready-to-run DuckDB SQL queries to stdout. |
 
-### 5.3 `fusebox-sandbox`
+### 5.4 `fusebox-sandbox`
 
 | Flag | Default | Description |
 |---|---|---|
 | `--driver` | `auto` | Sandbox backend: `auto` (probes `docker -> kiri -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. **Production / daily use targets `kiri`, `docker`, `podman`, or `firecracker`**; `namespace` is primarily intended for automated testing, CI, and containerless fallback (fixed `CLONE_NEWNET` without external internet egress). See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
-| `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). |
+| `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). Mutually exclusive with `--listen`. |
+| `--listen` | `""` | Reverse-connect mode: listen on `ADDR` (e.g. `0.0.0.0:8765`) for an outbound `fusebox-agent connect` on `/v1/reverse`. Generates a one-time session token if `--token` is omitted and prints a copy-pasteable `fusebox-agent connect` command. |
+| `--listen-tls` | `true` | Serve `--listen` over TLS (`wss://`). Automatically creates and reuses a persistent self-signed ECDSA cert in `~/.config/fusebox/listen-{cert,key}.pem` unless `--tls-cert`/`--tls-key` are supplied. |
+| `--tls-cert`, `--tls-key` | `""` | Optional PEM certificate and private key for `--listen`. |
 | `--token` | `$FUSEBOX_TOKEN` | Tunnel Bearer authentication token. |
 | `--session` | auto `sess-<uuid>` | Explicit session ID (useful for deterministic log correlation). |
 | `--state-dir` | `$TMPDIR/fusebox-sessions` | Host directory storing per-session mounts, shims, and chroots. |
@@ -597,4 +613,80 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 | `ESTALE (stale file handle)` on file save | File was modified concurrently on the Host PC since the agent last read it | Re-read `/workspace/<file>` to refresh cached `mtime_ns` and re-apply the edit. |
 | `EACCES: command requires interactive approval` | Command matched a `require_approval: true` template (e.g., `openocd`, `dfu-util`, `esptool.py`) and the approval channel denied it (no TTY, no webhook, timeout, or operator said no) | Start `fusebox-agent` with `--approval-mode tty` (interactive terminal), or `--approval-mode webhook --approval-webhook-url ...`; see section 5.1. |
 | `SyncClaudeGlobalDir` conflict error | Both host `~/.claude/<file>` and sandbox copy changed during the same session | Reconcile the conflicting file manually or use a clean `--state-dir` / omit `--claude-dir`. |
-| WSL2 `fusebox-sandbox` times out connecting to Windows `fusebox-agent.exe` (`172.19.0.1`) | Windows Firewall blocks inbound traffic from the WSL2 NAT `vEthernet (WSL)` interface, and WSL2 `127.0.0.1` is isolated in NAT mode | Either add a scoped Windows Firewall inbound rule / enable WSL2 `networkingMode=mirrored`, or tunnel over SSH (`ssh -R` / Tailscale) between the guest and host. |
+| WSL2 `fusebox-sandbox` times out connecting to Windows `fusebox-agent.exe` (`172.19.0.1`) | Windows Firewall blocks inbound traffic from the WSL2 NAT `vEthernet (WSL)` interface, and WSL2 `127.0.0.1` is isolated in NAT mode | Use reverse-connect (`fusebox-sandbox --listen ...` on WSL2 + `fusebox-agent.exe connect --server wss://<wsl-ip>:<port>/v1/reverse ...` on Windows — zero firewall changes needed), or add a scoped firewall rule / `networkingMode=mirrored`. |
+| Kiri `--oci-network bridge` container cannot reach host gateway `172.17.0.1` or external internet (connections time out) | Installing `docker.io` alongside `kiri-lite` creates a `docker0` bridge on `172.17.0.0/16` ahead of `kiri0` in `ip route`, sets `iptables -P FORWARD DROP` with `DOCKER-FORWARD` rules that drop `kiri0` packets, and binds NAT `MASQUERADE` to `!docker0` instead of `!kiri0` | Disable `docker.service` / `docker.socket` / `containerd.service`, delete `docker0` (`sudo ip link del docker0`), clear the stale `DOCKER-USER`/`DOCKER-FORWARD` jumps + set `sudo iptables -P FORWARD ACCEPT`, ensure `MASQUERADE` for `172.17.0.0/16 ! -o kiri0`, and restart `kiri.service`. |
+| `claude` fails inside Kiri with `--dangerously-skip-permissions cannot be used with root/sudo privileges` | `fusebox-sandbox` was launched as `root` without `--oci-user`, so the container runs as UID `0` | Run `fusebox-sandbox` under a non-root VPS user granted Kiri access (`sudo kiri host-access <user>`), pass `--oci-user <uid>:<gid>`, or use `--permission-mode acceptEdits --allowedTools "Read,Edit,Bash"`. |
+| `fusebox-agent connect` returns `EOF` every few seconds to a VPS `--listen` port | Cloud security group blocks the `--listen` TCP port, while a local TUN proxy (e.g. Mihomo/Clash fake-IP `198.18.x.x`) accepts the local TCP SYN before closing on upstream timeout | Open the `--listen` TCP port in the VPS cloud security group, or tunnel via `ssh -L 127.0.0.1:18765:127.0.0.1:8765 <vps>` and connect to `wss://127.0.0.1:18765/v1/reverse` with the same `--server-fingerprint`. |
+| `claude` ignores outer `ANTHROPIC_BASE_URL` env var or fails with `ENOTFOUND` on VPS | `~/.claude/settings.json`'s `env.ANTHROPIC_BASE_URL` overrides shell exports, and LAN-only API gateways (e.g. `192.168.x.x` internal DNS) are unreachable from public VPS DNS | Point `settings.json`'s `env.ANTHROPIC_BASE_URL` at a VPS-reachable URL (via Tailscale, SSH reverse forward to the Kiri bridge gateway `172.17.0.1`, or an external HTTPS gateway). |
+| `fs.stat` fails with `EINVAL: control character in "...\r"` | A script or command string piped from Windows PowerShell to Linux retained CRLF (`\r\n`) endings, so the guest requested a path ending in `\r` | Strip `\r` (`tr -d '\r'`) when staging Linux shell scripts from Windows, or keep LF endings (`\n`). |
+| `mkdir /tmp/fusebox-sessions/sess-...: permission denied` when switching from `root` to a non-root user | Older builds shared `/tmp/fusebox-sessions` across users (`root:root 0755`) | Upgrade to builds with per-UID default state directories (`/tmp/fusebox-sessions-<uid>`), or pass `--state-dir` explicitly. |
+
+---
+
+## 10. Production VPS Setup Guide (Headless Ubuntu + Kiri + Reverse-Connect)
+
+Verified end-to-end on Ubuntu 26.04 LTS (`x86_64`) + `kiri-lite` v0.2.2 + Windows 11 `fusebox-agent.exe connect` + Claude Code (`--mount-host-agents=true`):
+
+1. **Install `kiri-lite` (headless engine, ~2.7 MB) and Docker CLI on the VPS**:
+   ```bash
+   # Enable user_allow_other so Kiri containers can read FUSE mounts owned by a non-root user
+   grep -q '^user_allow_other' /etc/fuse.conf || echo 'user_allow_other' | sudo tee -a /etc/fuse.conf
+
+   # Install kiri-lite (.deb) and the docker CLI client
+   curl -fLO https://github.com/libracoder/kiri/releases/download/v0.2.2/kiri-lite_0.2.2_amd64.deb
+   sudo dpkg -i kiri-lite_0.2.2_amd64.deb || sudo apt-get install -f -y
+   sudo apt-get update && sudo apt-get install -y docker-cli || sudo apt-get install -y docker.io
+
+   # Important: if docker.io was installed, stop dockerd/containerd, remove docker0, and clean up
+   # docker.io's iptables FORWARD DROP / DOCKER-FORWARD rules so kiri0 (172.17.0.0/16) has full egress.
+   sudo systemctl disable --now docker.service docker.socket containerd.service 2>/dev/null || true
+   sudo ip link del docker0 2>/dev/null || true
+   sudo iptables -P FORWARD ACCEPT
+   sudo iptables -D FORWARD -j DOCKER-USER 2>/dev/null || true
+   sudo iptables -D FORWARD -j DOCKER-FORWARD 2>/dev/null || true
+   sudo iptables -t nat -D POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE 2>/dev/null || true
+   sudo iptables -t nat -C POSTROUTING -s 172.17.0.0/16 ! -o kiri0 -j MASQUERADE 2>/dev/null || \
+     sudo iptables -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o kiri0 -j MASQUERADE
+   sudo ln -sf /run/kiri/docker.sock /var/run/docker.sock
+   sudo systemctl restart kiri
+   ```
+
+2. **Create a non-root VPS user (recommended)** so Kiri containers and Claude Code do not run as UID `0`:
+   ```bash
+   sudo useradd -m -s /bin/bash user01
+   sudo mkdir -p /home/user01/.ssh && sudo cp /root/.ssh/authorized_keys /home/user01/.ssh/
+   sudo chown -R user01:user01 /home/user01/.ssh && sudo chmod 700 /home/user01/.ssh && sudo chmod 600 /home/user01/.ssh/authorized_keys
+   sudo kiri host-access user01
+   ```
+
+3. **Install Claude Code once on the VPS host** (reused read-only inside Kiri via default `--mount-host-agents=true`):
+   ```bash
+   # As user01
+   curl -fsSL https://claude.ai/install.sh | bash
+   export PATH="$HOME/.local/bin:$PATH"
+   kiri pull debian:bookworm-slim
+   ```
+
+4. **Start `fusebox-sandbox` on the VPS in reverse-connect mode** (persists its self-signed cert in `~/.config/fusebox/listen-{cert,key}.pem` and prints the fingerprint + copy-paste command):
+   ```bash
+   # As user01 (open TCP 8765 in the VPS firewall, or bind 127.0.0.1:8765 and use ssh -L)
+   fusebox-sandbox \
+     --driver kiri \
+     --oci-image debian:bookworm-slim \
+     --oci-network bridge \
+     --claude-dir "$HOME/.claude" \
+     --listen 0.0.0.0:8765 \
+     --token "$FUSEBOX_TOKEN" \
+     -- claude
+   ```
+
+5. **Connect from Windows / macOS / Linux PC (no inbound port or firewall change required)**:
+   ```powershell
+   fusebox-agent.exe connect `
+     --server wss://<vps-host>:8765/v1/reverse `
+     --server-fingerprint sha256:<printed-by-sandbox> `
+     --token "$env:FUSEBOX_TOKEN" `
+     --root C:\path\to\project `
+     --audit-db .\fusebox-audit.db
+   ```
+   *(If port `8765` is not open in the cloud firewall, add `-L 127.0.0.1:18765:127.0.0.1:8765` to your SSH command and dial `wss://127.0.0.1:18765/v1/reverse` with the same `--server-fingerprint`.)*

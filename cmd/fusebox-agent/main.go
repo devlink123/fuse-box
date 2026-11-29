@@ -30,15 +30,21 @@ func main() {
 	}
 
 	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "serve" {
+	mode := "serve"
+	if len(args) > 0 && (args[0] == "serve" || args[0] == "connect") {
+		mode = args[0]
 		args = args[1:]
 	}
 
-	fs := flag.NewFlagSet("fusebox-agent", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:8765", "TCP address to bind (loopback by default; use a WireGuard/ZeroTier/LAN interface IP for overlay access — not 0.0.0.0 on untrusted networks)")
+	fs := flag.NewFlagSet("fusebox-agent "+mode, flag.ExitOnError)
+	var listen string
+	var allowInsecureNoToken bool
+	if mode == "serve" {
+		fs.StringVar(&listen, "listen", "127.0.0.1:8765", "TCP address to bind (loopback by default; use a WireGuard/ZeroTier/LAN interface IP for overlay access — not 0.0.0.0 on untrusted networks)")
+		fs.BoolVar(&allowInsecureNoToken, "allow-insecure-no-token", false, "Allow running without --token / FUSEBOX_TOKEN (unsafe; local debugging only)")
+	}
 	root := fs.String("root", ".", "Host project root directory mapped to /workspace")
 	token := fs.String("token", os.Getenv("FUSEBOX_TOKEN"), "Shared tunnel Bearer authentication token")
-	allowInsecureNoToken := fs.Bool("allow-insecure-no-token", false, "Allow running without --token / FUSEBOX_TOKEN (unsafe; local debugging only)")
 	policyFile := fs.String("policy", "", "Optional YAML policy configuration file")
 	strictPolicy := fs.Bool("strict-policy", false, "Require every pushed-down command to match allowed_templates and block inline eval")
 	allowAllLocalPorts := fs.Bool("allow-all-local-ports", false, "Allow forwarding to any localhost TCP port, ignoring policy allowed_ports (source IP policy still applies)")
@@ -52,6 +58,10 @@ func main() {
 	filterSys := fs.Bool("filter-system-files", true, "Hide desktop.ini and Thumbs.db from directory listings")
 	simRTT := fs.Duration("simulated-rtt", 0, "Artificial round-trip latency for relay testing (e.g. 100ms)")
 	auditReads := fs.Bool("audit-reads", true, "Record FS read/stat/list operations in the audit log")
+	var cf connectFlags
+	if mode == "connect" {
+		cf.register(fs)
+	}
 	var af approvalFlags
 	fs.StringVar(&af.Mode, "approval-mode", "auto",
 		"Approval channel for RequireApproval operations (hardware flash, delete): deny|tty|webhook|desktop|command|auto. "+
@@ -64,7 +74,12 @@ func main() {
 	fs.StringVar(&af.Command, "approval-command", "", "Custom approval helper executable (JSON on stdin + FUSEBOX_APPROVAL_* env; exit 0 = approve); never run via a shell")
 	_ = fs.Parse(args)
 
-	if strings.TrimSpace(*token) == "" && !*allowInsecureNoToken {
+	if mode == "connect" {
+		if err := cf.validate(*token); err != nil {
+			log.Fatalf("connect: %v", err)
+		}
+	}
+	if strings.TrimSpace(*token) == "" && !allowInsecureNoToken {
 		log.Fatalf("refusing to start without --token / FUSEBOX_TOKEN (pass --allow-insecure-no-token only for local debugging)")
 	}
 
@@ -136,9 +151,9 @@ func main() {
 	}
 
 	ag, err := agent.New(agent.Config{
-		ListenAddr:            *listen,
+		ListenAddr:            listen,
 		AuthToken:             *token,
-		AllowInsecureNoToken:  *allowInsecureNoToken,
+		AllowInsecureNoToken:  allowInsecureNoToken,
 		Mapper:                mapper,
 		Policy:                polEngine,
 		Auditor:               auditor,
@@ -153,6 +168,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("agent init failed: %v", err)
 	}
+	if mode == "connect" {
+		if err := runConnect(ag, cf, mapper); err != nil {
+			approver.Close()
+			if sqliteLogger != nil {
+				_ = sqliteLogger.Close()
+			}
+			log.Fatalf("%v", err)
+		}
+		return
+	}
+
 	addr, err := ag.Start()
 	if err != nil {
 		log.Fatalf("agent listen failed: %v", err)
