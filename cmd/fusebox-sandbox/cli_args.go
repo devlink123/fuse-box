@@ -19,6 +19,29 @@ func (f *forwardList) Set(v string) error {
 	return nil
 }
 
+type bindList []sandbox.BindMount
+
+func (b *bindList) String() string {
+	var parts []string
+	for _, m := range *b {
+		s := m.Host + ":" + m.Guest
+		if m.ReadOnly {
+			s += ":ro"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (b *bindList) Set(v string) error {
+	m, err := parseBind(v)
+	if err != nil {
+		return err
+	}
+	*b = append(*b, m)
+	return nil
+}
+
 // sandboxCLIOptions captures parsed fusebox-sandbox CLI flags (excluding the driver re-exec hook).
 type sandboxCLIOptions struct {
 	Driver                   string
@@ -35,6 +58,8 @@ type sandboxCLIOptions struct {
 	OCISocket                string
 	OCINetwork               string
 	OCIUserns                string
+	OCIUser                  string
+	ExtraBinds               []sandbox.BindMount
 	FirecrackerBin           string
 	JailerBin                string
 	AllowUnjailedFirecracker bool
@@ -70,6 +95,7 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	ociSocket := fs.String("oci-socket", "", "Optional explicit KIRI_SOCKET or Docker Unix socket")
 	ociNetwork := fs.String("oci-network", "none", "OCI container network mode")
 	ociUserns := fs.String("oci-userns", "", "OCI container userns mode")
+	ociUser := fs.String("oci-user", "", "OCI container user (uid[:gid]), passed as kiri/docker run --user")
 	fcBin := fs.String("fc-bin", "", "Firecracker VMM binary path")
 	fcJailer := fs.String("fc-jailer", "", "Firecracker jailer binary path")
 	fcAllowUnjailed := fs.Bool("fc-allow-unjailed", false, "Allow running Firecracker without jailer")
@@ -85,6 +111,8 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	simRTT := fs.Duration("simulated-rtt", 0, "Simulated relay RTT latency")
 	var forwards forwardList
 	fs.Var(&forwards, "forward", "Forward TCP port [localPort:]remotePort (repeatable)")
+	var binds bindList
+	fs.Var(&binds, "bind", "Bind a host path into the container as HOST:GUEST[:ro|rw] (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
 		return sandboxCLIOptions{}, err
@@ -105,6 +133,8 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 		OCISocket:                *ociSocket,
 		OCINetwork:               *ociNetwork,
 		OCIUserns:                *ociUserns,
+		OCIUser:                  *ociUser,
+		ExtraBinds:               binds,
 		FirecrackerBin:           *fcBin,
 		JailerBin:                *fcJailer,
 		AllowUnjailedFirecracker: *fcAllowUnjailed,
@@ -169,6 +199,8 @@ func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, err
 		OCISocket:                o.OCISocket,
 		OCINetwork:               o.OCINetwork,
 		OCIUserns:                o.OCIUserns,
+		OCIUser:                  o.OCIUser,
+		ExtraBinds:               o.ExtraBinds,
 		FirecrackerBin:           o.FirecrackerBin,
 		JailerBin:                o.JailerBin,
 		AllowUnjailedFirecracker: o.AllowUnjailedFirecracker,
@@ -183,6 +215,49 @@ func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, err
 		HostTunnelToken:          o.HostTunnelToken,
 		SimulatedRTT:             o.SimulatedRTT,
 	}, nil
+}
+
+// parseBind parses HOST:GUEST[:ro|rw]. Guest must be an absolute POSIX path.
+// A Windows drive-letter host path (C:\dir:/guest:ro) is accepted.
+func parseBind(s string) (sandbox.BindMount, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return sandbox.BindMount{}, fmt.Errorf("expected HOST:GUEST[:ro|rw]")
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) < 2 {
+		return sandbox.BindMount{}, fmt.Errorf("expected HOST:GUEST[:ro|rw]")
+	}
+	ro := false
+	last := strings.ToLower(parts[len(parts)-1])
+	if last == "ro" || last == "rw" {
+		ro = last == "ro"
+		parts = parts[:len(parts)-1]
+	} else if last != "" && !strings.HasPrefix(parts[len(parts)-1], "/") && !strings.ContainsAny(parts[len(parts)-1], `\/`) {
+		return sandbox.BindMount{}, fmt.Errorf("unknown bind mode %q, want ro or rw", parts[len(parts)-1])
+	}
+	if len(parts) < 2 {
+		return sandbox.BindMount{}, fmt.Errorf("expected HOST:GUEST[:ro|rw]")
+	}
+	var host, guest string
+	if len(parts) >= 3 && len(parts[0]) == 1 {
+		c := parts[0][0]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+			host = parts[0] + ":" + parts[1]
+			guest = strings.Join(parts[2:], ":")
+		}
+	}
+	if host == "" {
+		host = parts[0]
+		guest = strings.Join(parts[1:], ":")
+	}
+	if host == "" || guest == "" {
+		return sandbox.BindMount{}, fmt.Errorf("bind host and guest paths must be non-empty")
+	}
+	if !strings.HasPrefix(guest, "/") {
+		return sandbox.BindMount{}, fmt.Errorf("bind guest path must be absolute")
+	}
+	return sandbox.BindMount{Host: host, Guest: guest, ReadOnly: ro}, nil
 }
 
 func parseFwd(s string) (int, int, error) {
