@@ -126,3 +126,48 @@ All baseline milestones + 2026-11-29 review P0–P2 hardening, Exec Venue implem
 3. **Cross-OS WSL2 NAT networking**: in WSL2 NAT mode, Windows Firewall blocks inbound connections from WSL2 (`172.19.0.1`); either permit the port on `vEthernet (WSL)`, use WSL2 `networkingMode=mirrored`, or tunnel over SSH/Tailscale (`ssh -R`).
 4. **Rust Linux guest build & interop test**: compile and run `cargo test --manifest-path rust/Cargo.toml --workspace` / `interop_go_agent` on a Linux host with `cargo` + `/dev/fuse`.
 5. **Line endings**: the Windows working tree is CRLF (`core.autocrlf=true`) while the index is LF, so raw `gofmt -l` lists CRLF files locally. CI on Linux is unaffected; `.gitattributes` pins LF only for shell scripts and workflows.
+
+---
+
+## 5. Planned Next-Session Enhancements & AI Agent Workaround Roadmap
+
+The following candidate enhancements address remaining cross-network, container-driver, and AI-agent ergonomics limitations (see also [`docs/comparison.md`](comparison.md)):
+
+### 5.1 Optional Reverse-Connect Transport (`fusebox-agent connect`, inspired by `cc-desk-tunnel`)
+- **Problem**: `fusebox-sandbox` currently dials `fusebox-agent serve` (`ws://`/`wss://`). Home/corporate NAT and Windows Firewall (including WSL2 NAT mode against `172.19.0.1`) block inbound connections unless Tailscale, WireGuard, `ssh -R`, or firewall rules are configured.
+- **Approach**: `internal/transport/mux.go` (`Peer`) is already a symmetric full-duplex JSON-RPC 2.0 multiplexer:
+  1. **Direct Reverse Mode**: `fusebox-sandbox --listen 0.0.0.0:8765 --token ...` (with optional TLS + pinned cert fingerprint) accepts an outbound WebSocket from `fusebox-agent connect --server wss://<vps>:8765/v1/reverse --token ... --root <proj>`. This also unlocks direct cross-OS Windows `fusebox-agent.exe` <-> WSL2 `fusebox-sandbox` live testing without touching Windows Firewall.
+  2. **Multi-Device / Multi-Session Reverse Relay** (optional next step): single public TLS port on VPS accepting persistent outbound connections keyed by `device_id`/`workspace_id`, with offline reconnect grace hold on PC sleep/wake so active cloud agent sessions survive brief disconnects.
+
+### 5.2 Driver, Cross-OS & Runtime Limitations to Address
+1. **OCI (`kiri`/`docker`/`podman`) `--forward` under `--oci-network none`**:
+   - Currently only `NamespaceDriver` implements `SandboxNetListener` (`SCM_RIGHTS` FD injection into `CLONE_NEWNET`).
+   - *Design*: reuse the already-mounted `/opt/fusebox/run` Unix socket directory to expose an allowlisted TCP/HTTP-proxy forwarder (paired with a tiny read-only in-container helper in `/opt/fusebox/shims`), enabling `--forward` and allowlisted model API egress inside `--oci-network none` containers without extra Linux capabilities or raw internet access.
+2. **Cross-OS Shell & Virtualenv Friction (Linux Sandbox -> Windows `fusebox-agent.exe`)**:
+   - Auto-translate common `source .venv/bin/activate && <cmd>` / `. .venv/bin/activate && <cmd>` patterns into `VIRTUAL_ENV=/workspace/.venv` + host `.venv\Scripts` (Windows) / `.venv/bin` (POSIX) `PATH` prepend so direct `shell="none"` execution works even without Git Bash.
+   - Stage a secret-free, read-only `/opt/fusebox/run/session-info.json` (exposing `host_os`, `supported_shells`, `large_file_guard_bytes`, `allowed_ports`, `phase`) so shims and prompt generators adapt automatically.
+3. **Background Process Observability**:
+   - Keep a small bounded output ring buffer (e.g. 64 KiB) per `managedProc` on `fusebox-agent`, expose `exec.logs` (or extend `exec.status`), and provide a lightweight `fusebox-logs <vpid>` shim for inspecting background dev servers (`npm run dev &`).
+4. **Large File (`EFBIG`) Ergonomics**:
+   - Allow configurable per-extension `large_file_guard_bytes` (e.g., higher cap for image attachments `.png`/`.jpg` while keeping 1 MiB for giant logs/binaries).
+5. **`NamespaceDriver` Resource Quotas & Rootless Preflight**:
+   - Apply cgroupv2 limits (`memory.max`, `cpu.max`, `pids.max`) when delegated cgroupv2 write access is available, and add a clear preflight check for rootless WSL2 remount limitations.
+
+### 5.3 Dynamic AI Agent System Prompt & Workaround Guide (`/opt/fusebox/AGENT_GUIDE.md`)
+Generate a compact, capability-aware guide at session start (staged `:ro` at `/opt/fusebox/AGENT_GUIDE.md`, with an opt-in `--inject-agent-guide` / `--print-agent-prompt` hook for `/home/sandbox/.claude/CLAUDE.md` or `--append-system-prompt`):
+- **Workspace mental model**: `/workspace` is the user's real PC repo via FUSE; native `Read`/`Edit`/`Write`/`Glob`/`Grep`/`Bash` work directly (never attempt `ssh` to reach the workspace).
+- **Error-to-workaround cheat sheet**:
+  - `EFBIG` (>1 MiB): do not slurp over FUSE; use pushed-down `rg`, `head`/`tail`, or a short `python3` slice script.
+  - `ESTALE`: file changed on the user's PC since last read; re-read before re-editing.
+  - `exit 126` (`mixes /workspace with /tmp`): move temp/patch files into `/workspace/.fusebox-tmp` or transfer via `cp`/`cat`.
+  - `PIP_REQUIRE_VIRTUALENV=1` or blocked `pip --user` / `npm -g`: install into project `.venv` / local `node_modules` (or use `--phase setup` for container-side tools).
+  - `EACCES` on hardware tools (`openocd`, `esptool.py`, `dfu-util`): requires operator approval; ask the user instead of retrying in a loop.
+  - Windows host (`host_os == "windows"`): avoid `/proc/*` and POSIX FIFOs in pushed-down commands, prefer direct tool calls (`python3 -m pytest`, `git ...`) over bash-only syntax when Git Bash is unavailable, and use `pwsh` for Windows-native inspection.
+- **Process scope**: `ps` and `kill <vpid>` operate strictly on processes started by the current session.
+
+### 5.4 Suggested Skills for Next Session
+- `grilling` (align reverse-connect & OCI Unix-socket forwarding design decisions before coding)
+- `codebase-design` (symmetric reverse transport & OCI forwarder module seams)
+- `writing-for-agents` (keep `AGENT_GUIDE.md` concise and high-signal)
+- `prototype` (validate Unix-socket forwarding in `--network none` or Windows <-> WSL2 reverse-connect)
+- `code-review` (review feature branch before opening the next PR)
