@@ -7,9 +7,11 @@ import (
 )
 
 const (
-	Version        = "v1"
-	Subprotocol    = "fusebox.v1"
-	TunnelPath     = "/v1/tunnel"
+	Version     = "v1"
+	Subprotocol = "fusebox.v1"
+	TunnelPath  = "/v1/tunnel"
+	// ReversePath is served by `fusebox-sandbox --listen`; `fusebox-agent connect` dials it outbound.
+	ReversePath    = "/v1/reverse"
 	JSONRPCVersion = "2.0"
 
 	DefaultMaxChunkBytes       = 256 * 1024

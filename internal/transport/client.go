@@ -47,6 +47,12 @@ type ClientConfig struct {
 	NotificationHandler NotificationHandler
 	OnConnect           func(ctx context.Context, peer *Peer, isReconnect bool) error
 	OnExpire            func(err error)
+	// Acceptor switches the Client into passive (reverse-connect) mode: instead of dialing URL it waits
+	// for the agent to connect in. A newer accepted connection takes over the active one; after the peer
+	// drops, GracePeriod (default 60s) bounds the reconnect wait before the mount is marked expired, but a
+	// later agent connection still recovers the session.
+	Acceptor ConnAcceptor
+	Logf     func(format string, args ...any)
 }
 
 // Client manages a persistent WebSocket tunnel with bounded reconnect and fast-fail expiry.
@@ -59,6 +65,11 @@ type Client struct {
 	reconnCond  *sync.Cond
 	reconnInPrg bool
 	closed      bool
+
+	// passive (Acceptor) mode state
+	passiveCancel context.CancelFunc
+	graceTimer    *time.Timer
+	graceGen      uint64
 }
 
 func NewClient(cfg ClientConfig) *Client {
@@ -95,6 +106,9 @@ func (c *Client) SetSimulatedRTT(rtt time.Duration) {
 }
 
 func (c *Client) Connect(ctx context.Context) error {
+	if c.cfg.Acceptor != nil {
+		return c.connectPassive(ctx)
+	}
 	peer, err := c.dialOnce(ctx)
 	if err != nil {
 		return err
@@ -149,6 +163,11 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 func (c *Client) onPeerClosed(closedPeer *Peer, closeErr error) {
 	c.mu.Lock()
 	if c.closed || c.peer != closedPeer {
+		c.mu.Unlock()
+		return
+	}
+	if c.cfg.Acceptor != nil {
+		c.onPassivePeerClosedLocked(closeErr)
 		c.mu.Unlock()
 		return
 	}
@@ -295,6 +314,12 @@ func (c *Client) Close() error {
 	peer := c.peer
 	c.peer = nil
 	c.state = StateDisconnected
+	if c.passiveCancel != nil {
+		c.passiveCancel()
+	}
+	if c.graceTimer != nil {
+		c.graceTimer.Stop()
+	}
 	c.reconnCond.Broadcast()
 	c.mu.Unlock()
 	if peer != nil {

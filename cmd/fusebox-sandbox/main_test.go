@@ -188,3 +188,41 @@ func TestParseSandboxCLIArgsHostAgentFlags(t *testing.T) {
 		t.Fatalf("expected invalid --agent-bind to fail")
 	}
 }
+
+func TestParseSandboxCLIArgsReverseListen(t *testing.T) {
+	opts, err := parseSandboxCLIArgs([]string{"-listen", "0.0.0.0:8765", "-token", "t1", "claude"})
+	if err != nil {
+		t.Fatalf("parse -listen: %v", err)
+	}
+	if opts.Listen != "0.0.0.0:8765" || !opts.ListenTLS {
+		t.Fatalf("unexpected listen opts: %+v", opts)
+	}
+
+	// Mutual exclusion and TLS flag checks.
+	badCases := [][]string{
+		{"-listen", "0.0.0.0:8765", "-server", "ws://127.0.0.1:8765/v1/tunnel"},
+		{"-listen", "0.0.0.0:8765", "-tls-cert", "/tmp/c.pem"},
+		{"-listen", "0.0.0.0:8765", "-tls-key", "/tmp/k.pem"},
+		{"-listen", "0.0.0.0:8765", "-listen-tls=false", "-tls-cert", "/tmp/c.pem", "-tls-key", "/tmp/k.pem"},
+		{"-tls-cert", "/tmp/c.pem", "-tls-key", "/tmp/k.pem"},
+	}
+	for _, args := range badCases {
+		if _, err := parseSandboxCLIArgs(args); err == nil {
+			t.Errorf("expected parse error for args %v", args)
+		}
+	}
+
+	bannerTLS := reverseBanner("0.0.0.0:8765", "[::]:8765", true, "sha256:abcd", "gen-tok", true)
+	if !strings.Contains(bannerTLS, "wss://<this-host>:8765/v1/reverse") ||
+		!strings.Contains(bannerTLS, "--server-fingerprint sha256:abcd") ||
+		!strings.Contains(bannerTLS, "--token gen-tok") {
+		t.Fatalf("unexpected TLS banner:\n%s", bannerTLS)
+	}
+
+	bannerPlain := reverseBanner("192.168.1.5:8765", "192.168.1.5:8765", false, "", "user-tok", false)
+	if !strings.Contains(bannerPlain, "ws://192.168.1.5:8765/v1/reverse") ||
+		strings.Contains(bannerPlain, "user-tok") ||
+		!strings.Contains(bannerPlain, "WARNING") {
+		t.Fatalf("unexpected plaintext banner:\n%s", bannerPlain)
+	}
+}

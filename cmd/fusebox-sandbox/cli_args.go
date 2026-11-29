@@ -110,6 +110,10 @@ type sandboxCLIOptions struct {
 	KeepStateDir             bool
 	MountHostAgents          bool
 	HostAgentBinds           []sandbox.HostAgentBind
+	Listen                   string
+	ListenTLS                bool
+	TLSCertFile              string
+	TLSKeyFile               string
 	Command                  []string
 }
 
@@ -158,9 +162,32 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	fs.Var(&forwards, "forward", "Forward TCP port [localPort:]remotePort (repeatable)")
 	var binds bindList
 	fs.Var(&binds, "bind", "Bind a host path into the container as HOST:GUEST[:ro|rw] (repeatable)")
+	listen := fs.String("listen", "", "Reverse-connect mode: listen on ADDR (e.g. 0.0.0.0:8765) for an outbound 'fusebox-agent connect' instead of dialing --server")
+	listenTLS := fs.Bool("listen-tls", true, "Serve --listen over TLS (wss://); a persistent self-signed certificate is created in ~/.config/fusebox unless --tls-cert/--tls-key are given")
+	tlsCert := fs.String("tls-cert", "", "PEM certificate for --listen")
+	tlsKey := fs.String("tls-key", "", "PEM private key for --listen")
 
 	if err := fs.Parse(args); err != nil {
 		return sandboxCLIOptions{}, err
+	}
+	serverSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "server" {
+			serverSet = true
+		}
+	})
+	if strings.TrimSpace(*listen) != "" {
+		if serverSet {
+			return sandboxCLIOptions{}, fmt.Errorf("--listen and --server are mutually exclusive")
+		}
+		if (*tlsCert == "") != (*tlsKey == "") {
+			return sandboxCLIOptions{}, fmt.Errorf("--tls-cert and --tls-key must be given together")
+		}
+		if !*listenTLS && *tlsCert != "" {
+			return sandboxCLIOptions{}, fmt.Errorf("--tls-cert/--tls-key conflict with --listen-tls=false")
+		}
+	} else if *tlsCert != "" || *tlsKey != "" {
+		return sandboxCLIOptions{}, fmt.Errorf("--tls-cert/--tls-key require --listen")
 	}
 
 	switch strings.ToLower(strings.TrimSpace(*phase)) {
@@ -210,6 +237,10 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 		KeepStateDir:             *keepStateDir,
 		MountHostAgents:          *mountHostAgents,
 		HostAgentBinds:           agentBinds,
+		Listen:                   strings.TrimSpace(*listen),
+		ListenTLS:                *listenTLS,
+		TLSCertFile:              *tlsCert,
+		TLSKeyFile:               *tlsKey,
 		Command:                  fs.Args(),
 	}
 	if len(opts.Command) == 0 {

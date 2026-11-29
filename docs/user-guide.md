@@ -219,7 +219,20 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
   --approval-webhook-secret "$HMAC_SECRET"
 ```
 
-### 5.2 `fusebox-agent audit-export`
+### 5.2 `fusebox-agent connect` (Reverse-Connect Mode)
+
+Use `connect` when the PC is behind NAT or a firewall (including WSL2 NAT mode) and cannot accept inbound connections. All workspace, policy, audit, and approval flags from `serve` apply identically; `--token` / `$FUSEBOX_TOKEN` is always required.
+
+| Flag | Default | Description |
+|---|---|---|
+| `--server` | `$FUSEBOX_SERVER` | Sandbox reverse endpoint printed by `fusebox-sandbox --listen`, e.g. `wss://<vps>:8765/v1/reverse`. |
+| `--server-fingerprint` | `$FUSEBOX_SERVER_FINGERPRINT` | Pin the sandbox leaf TLS certificate SHA-256 (`sha256:<hex>`, printed by `fusebox-sandbox --listen`). Required for self-signed `wss://`. |
+| `--require-tls` | `false` | Refuse plaintext `ws://` even to loopback or private LAN addresses. |
+| `--allow-insecure-ws` | `false` | Opt-out allowing plaintext `ws://` to non-private (public) addresses (unsafe). |
+
+Plaintext `ws://` is allowed silently for loopback, allowed with a warning when every resolved IP (including internal DNS lookups) falls in private/LAN ranges (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `fc00::/7`, `fe80::/10`), and refused for public addresses unless `--allow-insecure-ws` is set.
+
+### 5.3 `fusebox-agent audit-export`
 
 | Flag | Default | Description |
 |---|---|---|
@@ -227,12 +240,15 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
 | `--out` | `fusebox-audit.jsonl` | Destination JSONL file for DuckDB ingestion. |
 | `--print-duckdb-sql` | `true` | Print ready-to-run DuckDB SQL queries to stdout. |
 
-### 5.3 `fusebox-sandbox`
+### 5.4 `fusebox-sandbox`
 
 | Flag | Default | Description |
 |---|---|---|
 | `--driver` | `auto` | Sandbox backend: `auto` (probes `kiri -> docker -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. **Production / daily use targets `kiri`, `docker`, `podman`, or `firecracker`**; `namespace` is primarily intended for automated testing, CI, and containerless fallback (fixed `CLONE_NEWNET` without external internet egress). See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
-| `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). |
+| `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). Mutually exclusive with `--listen`. |
+| `--listen` | `""` | Reverse-connect mode: listen on `ADDR` (e.g. `0.0.0.0:8765`) for an outbound `fusebox-agent connect` on `/v1/reverse`. Generates a one-time session token if `--token` is omitted and prints a copy-pasteable `fusebox-agent connect` command. |
+| `--listen-tls` | `true` | Serve `--listen` over TLS (`wss://`). Automatically creates and reuses a persistent self-signed ECDSA cert in `~/.config/fusebox/listen-{cert,key}.pem` unless `--tls-cert`/`--tls-key` are supplied. |
+| `--tls-cert`, `--tls-key` | `""` | Optional PEM certificate and private key for `--listen`. |
 | `--token` | `$FUSEBOX_TOKEN` | Tunnel Bearer authentication token. |
 | `--session` | auto `sess-<uuid>` | Explicit session ID (useful for deterministic log correlation). |
 | `--state-dir` | `$TMPDIR/fusebox-sessions` | Host directory storing per-session mounts, shims, and chroots. |

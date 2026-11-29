@@ -22,7 +22,9 @@ func main() {
 	}
 
 	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "serve" {
+	mode := "serve"
+	if len(args) > 0 && (args[0] == "serve" || args[0] == "connect") {
+		mode = args[0]
 		args = args[1:]
 	}
 
@@ -42,6 +44,8 @@ func main() {
 	filterSys := fs.Bool("filter-system-files", true, "Hide desktop.ini and Thumbs.db from directory listings")
 	simRTT := fs.Duration("simulated-rtt", 0, "Artificial round-trip latency for relay testing (e.g. 100ms)")
 	auditReads := fs.Bool("audit-reads", true, "Record FS read/stat/list operations in the audit log")
+	var cf connectFlags
+	cf.register(fs)
 	var af approvalFlags
 	fs.StringVar(&af.Mode, "approval-mode", "auto",
 		"Approval channel for RequireApproval operations (hardware flash, delete): deny|tty|webhook|desktop|command|auto. "+
@@ -54,6 +58,11 @@ func main() {
 	fs.StringVar(&af.Command, "approval-command", "", "Custom approval helper executable (JSON on stdin + FUSEBOX_APPROVAL_* env; exit 0 = approve); never run via a shell")
 	_ = fs.Parse(args)
 
+	if mode == "connect" {
+		if err := cf.validate(*token); err != nil {
+			log.Fatalf("connect: %v", err)
+		}
+	}
 	if strings.TrimSpace(*token) == "" && !*allowInsecureNoToken {
 		log.Fatalf("refusing to start without --token / FUSEBOX_TOKEN (pass --allow-insecure-no-token only for local debugging)")
 	}
@@ -135,6 +144,17 @@ func main() {
 	if err != nil {
 		log.Fatalf("agent init failed: %v", err)
 	}
+	if mode == "connect" {
+		if err := runConnect(ag, cf, mapper); err != nil {
+			approver.Close()
+			if sqliteLogger != nil {
+				_ = sqliteLogger.Close()
+			}
+			log.Fatalf("%v", err)
+		}
+		return
+	}
+
 	addr, err := ag.Start()
 	if err != nil {
 		log.Fatalf("agent listen failed: %v", err)
