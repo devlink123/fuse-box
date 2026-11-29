@@ -151,7 +151,7 @@ All three drivers implement `sandbox.Driver` (`internal/sandbox/driver.go`). For
      - `io_uring_setup`, `io_uring_enter`, `io_uring_register`
      - `socket(AF_VSOCK, ...)` (`EAFNOSUPPORT`)
 2. **`oci` Driver (`internal/sandbox/oci.go` — Kiri, Docker, Podman)**:
-   - Explicit `--driver kiri` / `docker` / `podman` locates `kiri` (`KIRI_SOCKET` / `~/.kiri/run/docker.sock`), Docker, or Podman. `--driver auto` selects `namespace` on Linux even when those OCI runtimes are installed.
+   - Auto-detects `docker` -> `kiri` (`KIRI_SOCKET` / `~/.kiri/run/docker.sock`) -> `podman`, and `--driver auto` falls back to `namespace` when none is installed. Firecracker stays explicit (`--driver firecracker`).
    - Enforces `--cap-drop ALL`, `--security-opt no-new-privileges`, custom OCI seccomp JSON profile (matching the BPF denylist), `--network none` by default, `--userns` (`keep-id` on Podman, `host` on Kiri, omitted on Docker unless explicitly configured), `--user <uid>:<gid>`, `--read-only` root filesystem with `noexec,nosuid` `/tmp` tmpfs, `--pids-limit`, `--memory`, `--cpus`, and a `:ro` bind mount on `/opt/fusebox/run`.
 3. **`firecracker` Driver (`internal/sandbox/firecracker.go`, `vsock_linux.go`)**:
    - Launches microVMs exclusively through `jailer` by default (`BuildFirecrackerLaunch` + `prepareFirecrackerJail`), staging `vmlinux`, **read-only** `rootfs.ext4` (`/dev/vda`), and a per-session ephemeral **writable** `scratch.ext4` (`/dev/vdb`) inside the chroot jail.

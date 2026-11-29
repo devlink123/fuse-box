@@ -9,7 +9,7 @@ This guide walks through building, configuring, running, auditing, and troublesh
 - **Build Machine**: Go `1.22+` (`CGO_ENABLED=0` static builds; no C compiler or SQLite C headers required).
 - **Cloud Sandbox Host**:
   - Linux kernel `5.15+` (`6.x` recommended) with `/dev/fuse` enabled.
-  - For `--driver namespace` (`--driver auto` on Linux): unprivileged user namespaces enabled (`kernel.unprivileged_userns_clone=1`) or `CAP_SYS_ADMIN`, plus `python3`/`bash` on the base host rootfs.
+  - For `--driver namespace` (also the `--driver auto` fallback): unprivileged user namespaces enabled (`kernel.unprivileged_userns_clone=1`) or `CAP_SYS_ADMIN`, plus `python3`/`bash` on the base host rootfs.
   - For `--driver kiri` / `docker` / `podman`: Kiri (`kiri` CLI or `~/.kiri/run/docker.sock` / `KIRI_SOCKET`), Docker, or Podman installed.
   - For `--driver firecracker`: `/dev/kvm`, `firecracker`, `jailer`, `mkfs.ext4`, a Linux `vmlinux` kernel image, and a rootfs built via `scripts/build-firecracker-rootfs.sh`.
 - **User Local PC (`fusebox-agent`)**:
@@ -114,7 +114,7 @@ Inside that sandboxed shell:
 
 ## 4. Choosing & Configuring Sandbox Backends
 
-### 4.1 Linux Namespace Backend (`--driver namespace`, `--driver auto`)
+### 4.1 Linux Namespace Backend (`--driver namespace`)
 
 Best for fast startup (`< 100 ms`) on Linux cloud VMs without requiring Docker or `/dev/kvm`:
 - Isolates `user`, `net`, `cgroup`, `mnt`, `pid`, `uts`, and `ipc` namespaces.

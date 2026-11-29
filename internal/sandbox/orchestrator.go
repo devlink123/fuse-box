@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -85,22 +84,12 @@ func SelectDriver(name, ociRuntime string) (Driver, error) {
 	return drv, err
 }
 
-// NamespaceDriverAvailable reports whether the Linux namespace sandbox can be
-// selected. Auto-detect never silently switches to Docker/Kiri/Podman on Linux.
-func NamespaceDriverAvailable() bool {
-	return runtime.GOOS == "linux"
-}
-
 // SelectDriverWithSocket resolves a sandbox driver name.
-// Empty or "auto" selects namespace when it is available (Linux). OCI runtimes
-// (kiri, docker, podman) and firecracker are explicit --driver values. On
-// non-Linux hosts auto falls back to an installed OCI runtime if present.
+// Empty or "auto" probes runtimes in order: docker -> kiri -> podman -> namespace.
+// Firecracker is explicit-only (--driver firecracker).
 func SelectDriverWithSocket(name, ociRuntime, ociSocket string) (Driver, string, error) {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "", "auto":
-		if NamespaceDriverAvailable() {
-			return NewNamespaceDriver(), "namespace", nil
-		}
 		if ociRuntime != "" && ociRuntime != "auto" {
 			return NewOCIDriver(ociRuntime), ociRuntime, nil
 		}
