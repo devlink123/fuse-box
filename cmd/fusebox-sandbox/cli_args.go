@@ -19,6 +19,14 @@ func (f *forwardList) Set(v string) error {
 	return nil
 }
 
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 type bindList []sandbox.BindMount
 
 func (b *bindList) String() string {
@@ -39,6 +47,27 @@ func (b *bindList) Set(v string) error {
 		return err
 	}
 	*b = append(*b, m)
+	return nil
+}
+
+type agentBindList []sandbox.HostAgentBind
+
+func (a *agentBindList) String() string {
+	var parts []string
+	for _, b := range *a {
+		parts = append(parts, b.Name+"="+b.HostPath)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (a *agentBindList) Set(v string) error {
+	name, hostPath, ok := strings.Cut(strings.TrimSpace(v), "=")
+	name = strings.TrimSpace(name)
+	hostPath = strings.TrimSpace(hostPath)
+	if !ok || name == "" || hostPath == "" {
+		return fmt.Errorf("expected NAME=HOST_PATH (e.g. claude=/home/user/.local/share/claude)")
+	}
+	*a = append(*a, sandbox.HostAgentBind{Name: name, HostPath: hostPath})
 	return nil
 }
 
@@ -74,6 +103,13 @@ type sandboxCLIOptions struct {
 	HostTunnelToken          string
 	SimulatedRTT             time.Duration
 	ForwardPorts             []string
+	Phase                    string
+	AIAgentPrefixes          []string
+	HostLocalPrefixes        []string
+	HostLocalTools           []string
+	KeepStateDir             bool
+	MountHostAgents          bool
+	HostAgentBinds           []sandbox.HostAgentBind
 	Command                  []string
 }
 
@@ -81,7 +117,7 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	fs := flag.NewFlagSet("fusebox-sandbox", flag.ContinueOnError)
 	fs.SetOutput(os.NewFile(0, os.DevNull))
 
-	driver := fs.String("driver", "namespace", "Sandbox backend")
+	driver := fs.String("driver", "auto", "Sandbox backend: auto (kiri -> docker -> podman -> namespace), kiri, docker, podman, oci, namespace, or firecracker")
 	serverURL := fs.String("server", "ws://127.0.0.1:8765/v1/tunnel", "Host Agent WebSocket tunnel URL")
 	token := fs.String("token", os.Getenv("FUSEBOX_TOKEN"), "Tunnel Bearer authentication token")
 	sessionID := fs.String("session", "", "Optional explicit session ID")
@@ -109,6 +145,15 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	fcTunnelTarget := fs.String("fc-tunnel-target", "", "Upstream Host Agent WebSocket URL for vsock tunnel bridge")
 	fcTunnelToken := fs.String("fc-tunnel-token", "", "Bearer token for vsock tunnel bridge (never logged)")
 	simRTT := fs.Duration("simulated-rtt", 0, "Simulated relay RTT latency")
+	phase := fs.String("phase", "task", "Execution venue phase: task (default push-down) or setup (stay in container)")
+	keepStateDir := fs.Bool("keep-state-dir", false, "Keep per-session state directory after exit for debugging")
+	mountHostAgents := fs.Bool("mount-host-agents", true, "Automatically bind-mount host-installed AI agent binaries read-only under /opt/fusebox/agents (never binds $HOME or ~/.claude)")
+	var agentBinds agentBindList
+	fs.Var(&agentBinds, "agent-bind", "Explicitly bind a host-installed agent directory/binary read-only as NAME=HOST_PATH (repeatable)")
+	var agentPrefixes, hostLocalPrefixes, hostLocalTools stringList
+	fs.Var(&agentPrefixes, "agent-prefix", "AI agent path prefix kept in container (repeatable)")
+	fs.Var(&hostLocalPrefixes, "host-local-prefix", "Host-local path prefix pushed down to fusebox-agent (repeatable)")
+	fs.Var(&hostLocalTools, "host-local-tool", "Host-local tool name pushed down to fusebox-agent (repeatable)")
 	var forwards forwardList
 	fs.Var(&forwards, "forward", "Forward TCP port [localPort:]remotePort (repeatable)")
 	var binds bindList
@@ -116,6 +161,15 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 
 	if err := fs.Parse(args); err != nil {
 		return sandboxCLIOptions{}, err
+	}
+
+	switch strings.ToLower(strings.TrimSpace(*phase)) {
+	case "", "task":
+		*phase = "task"
+	case "setup":
+		*phase = "setup"
+	default:
+		return sandboxCLIOptions{}, fmt.Errorf("invalid --phase %q (expected task or setup)", *phase)
 	}
 
 	opts := sandboxCLIOptions{
@@ -149,6 +203,13 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 		HostTunnelToken:          *fcTunnelToken,
 		SimulatedRTT:             *simRTT,
 		ForwardPorts:             forwards,
+		Phase:                    *phase,
+		AIAgentPrefixes:          agentPrefixes,
+		HostLocalPrefixes:        hostLocalPrefixes,
+		HostLocalTools:           hostLocalTools,
+		KeepStateDir:             *keepStateDir,
+		MountHostAgents:          *mountHostAgents,
+		HostAgentBinds:           agentBinds,
 		Command:                  fs.Args(),
 	}
 	if len(opts.Command) == 0 {
@@ -194,26 +255,33 @@ func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, err
 			CPUs:     o.CPUs,
 			MaxPIDs:  256,
 		},
-		ForwardPorts:             fwdRules,
-		OCIImage:                 o.OCIImage,
-		OCISocket:                o.OCISocket,
-		OCINetwork:               o.OCINetwork,
-		OCIUserns:                o.OCIUserns,
-		OCIUser:                  o.OCIUser,
-		ExtraBinds:               o.ExtraBinds,
-		FirecrackerBin:           o.FirecrackerBin,
-		JailerBin:                o.JailerBin,
-		AllowUnjailedFirecracker: o.AllowUnjailedFirecracker,
-		KernelImagePath:          o.KernelImagePath,
-		RootfsImagePath:          o.RootfsImagePath,
-		VirtiofsdBin:             o.VirtiofsdBin,
-		WorkspaceHostMount:       o.WorkspaceHostMount,
-		VirtioFSTag:              o.VirtioFSTag,
-		VsockControlPort:         o.VsockControlPort,
-		VsockTunnelPort:          o.VsockTunnelPort,
-		HostTunnelTarget:         o.HostTunnelTarget,
-		HostTunnelToken:          o.HostTunnelToken,
-		SimulatedRTT:             o.SimulatedRTT,
+		ForwardPorts:               fwdRules,
+		OCIImage:                   o.OCIImage,
+		OCISocket:                  o.OCISocket,
+		OCINetwork:                 o.OCINetwork,
+		OCIUserns:                  o.OCIUserns,
+		OCIUser:                    o.OCIUser,
+		ExtraBinds:                 o.ExtraBinds,
+		FirecrackerBin:             o.FirecrackerBin,
+		JailerBin:                  o.JailerBin,
+		AllowUnjailedFirecracker:   o.AllowUnjailedFirecracker,
+		KernelImagePath:            o.KernelImagePath,
+		RootfsImagePath:            o.RootfsImagePath,
+		VirtiofsdBin:               o.VirtiofsdBin,
+		WorkspaceHostMount:         o.WorkspaceHostMount,
+		VirtioFSTag:                o.VirtioFSTag,
+		VsockControlPort:           o.VsockControlPort,
+		VsockTunnelPort:            o.VsockTunnelPort,
+		HostTunnelTarget:           o.HostTunnelTarget,
+		HostTunnelToken:            o.HostTunnelToken,
+		SimulatedRTT:               o.SimulatedRTT,
+		Phase:                      o.Phase,
+		AIAgentPrefixes:            o.AIAgentPrefixes,
+		HostLocalPrefixes:          o.HostLocalPrefixes,
+		HostLocalTools:             o.HostLocalTools,
+		KeepStateDir:               o.KeepStateDir,
+		DisableAutoMountHostAgents: !o.MountHostAgents,
+		HostAgentBinds:             o.HostAgentBinds,
 	}, nil
 }
 

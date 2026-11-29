@@ -3,8 +3,10 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/devlink123/fuse-box/internal/bashproxy"
@@ -19,69 +21,117 @@ type PortForwardRule struct {
 }
 
 type OrchestratorConfig struct {
-	DriverName               string // "namespace", "oci", "firecracker"
-	StateRootDir             string
-	SessionID                string
-	ServerURL                string
-	AuthToken                string
-	ProxyBashBin             string
-	ClaudeGlobalSrc          string
-	GuestWorkspace           string
-	EnableSeccomp            bool
-	Limits                   ResourceLimits
-	ForwardPorts             []PortForwardRule
-	ExtraEnv                 map[string]string
-	OCIRuntime               string
-	OCIImage                 string
-	OCISocket                string
-	OCINetwork               string
-	OCIUserns                string
-	OCIUser                  string
-	ExtraBinds               []BindMount
-	FirecrackerBin           string
-	JailerBin                string
-	AllowUnjailedFirecracker bool
-	KernelImagePath          string
-	RootfsImagePath          string
-	ScratchImagePath         string
-	VirtiofsdBin             string
-	WorkspaceHostMount       string
-	VirtioFSSockPath         string
-	VirtioFSTag              string
-	VirtioFSCache            string
-	VirtioFSSandbox          string
-	VsockControlPort         uint32
-	VsockTunnelPort          uint32
-	HostTunnelTarget         string
-	HostTunnelToken          string
-	SimulatedRTT             time.Duration
+	DriverName                 string // "namespace", "oci", "firecracker"
+	StateRootDir               string
+	SessionID                  string
+	ServerURL                  string
+	AuthToken                  string
+	ProxyBashBin               string
+	ClaudeGlobalSrc            string
+	GuestWorkspace             string
+	EnableSeccomp              bool
+	Limits                     ResourceLimits
+	ForwardPorts               []PortForwardRule
+	ExtraEnv                   map[string]string
+	OCIRuntime                 string
+	OCIImage                   string
+	OCISocket                  string
+	OCINetwork                 string
+	OCIUserns                  string
+	OCIUser                    string
+	ExtraBinds                 []BindMount
+	FirecrackerBin             string
+	JailerBin                  string
+	AllowUnjailedFirecracker   bool
+	KernelImagePath            string
+	RootfsImagePath            string
+	ScratchImagePath           string
+	VirtiofsdBin               string
+	WorkspaceHostMount         string
+	VirtioFSSockPath           string
+	VirtioFSTag                string
+	VirtioFSCache              string
+	VirtioFSSandbox            string
+	VsockControlPort           uint32
+	VsockTunnelPort            uint32
+	HostTunnelTarget           string
+	HostTunnelToken            string
+	SimulatedRTT               time.Duration
+	Phase                      string
+	AIAgentPrefixes            []string
+	HostLocalPrefixes          []string
+	HostLocalTools             []string
+	KeepStateDir               bool
+	DisableAutoMountHostAgents bool
+	HostAgentBinds             []HostAgentBind
+	HostHomeDir                string
 }
 
 // ManagedSession encapsulates the FUSE mount, Controller, PortForwarder, and Sandbox Instance for one Cloud Code session.
 type ManagedSession struct {
-	SessionID   string
-	StateDir    string
-	MountDir    string
-	ShortRunDir string
-	Ctrl        *fusefs.Controller
-	Mount       *fusefs.MountHandle
-	Instance    Instance
+	SessionID    string
+	StateDir     string
+	MountDir     string
+	ShortRunDir  string
+	KeepStateDir bool
+	Ctrl         *fusefs.Controller
+	Mount        *fusefs.MountHandle
+	Instance     Instance
 }
 
 func SelectDriver(name, ociRuntime string) (Driver, error) {
-	switch name {
-	case "", "namespace":
-		return NewNamespaceDriver(), nil
-	case "oci", "kiri", "docker", "podman":
-		rt := ociRuntime
-		if rt == "" && name != "oci" {
-			rt = name
+	drv, _, err := SelectDriverWithSocket(name, ociRuntime, "")
+	return drv, err
+}
+
+// SelectDriverWithSocket resolves a sandbox driver name.
+// Empty or "auto" probes runtimes in priority order: kiri -> docker -> podman -> namespace.
+func SelectDriverWithSocket(name, ociRuntime, ociSocket string) (Driver, string, error) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "auto":
+		if ociRuntime != "" && ociRuntime != "auto" {
+			return NewOCIDriver(ociRuntime), ociRuntime, nil
 		}
-		return NewOCIDriver(rt), nil
+		if cliBin, envExtra, err := DetectOCIRuntime("auto", ociSocket); err == nil {
+			resolved := inferOCIRuntimeName(cliBin, envExtra)
+			return NewOCIDriver(resolved), resolved, nil
+		}
+		return NewNamespaceDriver(), "namespace", nil
+	case "namespace":
+		return NewNamespaceDriver(), "namespace", nil
+	case "oci", "kiri", "docker", "podman":
+		rt := strings.ToLower(strings.TrimSpace(ociRuntime))
+		if rt == "" && strings.ToLower(strings.TrimSpace(name)) != "oci" {
+			rt = strings.ToLower(strings.TrimSpace(name))
+		}
+		resolved := rt
+		if resolved == "" || resolved == "auto" {
+			if cliBin, envExtra, err := DetectOCIRuntime("auto", ociSocket); err == nil {
+				resolved = inferOCIRuntimeName(cliBin, envExtra)
+			} else {
+				resolved = "oci"
+			}
+		}
+		return NewOCIDriver(rt), resolved, nil
 	case "firecracker":
-		return NewFirecrackerDriver(), nil
+		return NewFirecrackerDriver(), "firecracker", nil
 	default:
-		return nil, fmt.Errorf("unknown sandbox driver %q (expected namespace, oci, kiri, docker, podman, or firecracker)", name)
+		return nil, "", fmt.Errorf("unknown sandbox driver %q (expected auto, kiri, docker, podman, oci, namespace, or firecracker)", name)
+	}
+}
+
+func inferOCIRuntimeName(cliBin string, envExtra []string) string {
+	for _, kv := range envExtra {
+		if strings.Contains(strings.ToLower(kv), "kiri") {
+			return "kiri"
+		}
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(cliBin), ".exe"))
+	switch base {
+	case "kiri", "docker", "podman":
+		return base
+	default:
+		return "oci"
 	}
 }
 
@@ -140,6 +190,48 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		}
 	}
 
+	drv, resolvedDriver, err := SelectDriverWithSocket(cfg.DriverName, cfg.OCIRuntime, cfg.OCISocket)
+	if err != nil {
+		cleanupEarly()
+		return nil, err
+	}
+
+	hostHome := cfg.HostHomeDir
+	if hostHome == "" {
+		hostHome, _ = os.UserHomeDir()
+	}
+	if err := ValidateUserExtraBinds(cfg.ExtraBinds, hostHome); err != nil {
+		cleanupEarly()
+		return nil, err
+	}
+
+	mergedBinds := append([]BindMount(nil), cfg.ExtraBinds...)
+	var agentPathDirs []string
+	if !cfg.DisableAutoMountHostAgents || len(cfg.HostAgentBinds) > 0 {
+		agentBinds, binLinks, pathDirs, warns, err := ResolveHostAgentBinds(HostAgentResolveOptions{
+			AutoDiscover: !cfg.DisableAutoMountHostAgents,
+			HostHome:     hostHome,
+			Explicit:     cfg.HostAgentBinds,
+			Existing:     mergedBinds,
+			OCIUser:      cfg.OCIUser,
+			OCIUserns:    cfg.OCIUserns,
+			DriverName:   resolvedDriver,
+		})
+		for _, w := range warns {
+			log.Printf("fusebox-sandbox: %s", w)
+		}
+		if err != nil {
+			cleanupEarly()
+			return nil, fmt.Errorf("resolve host agent binds: %w", err)
+		}
+		if err := StageHostAgentLinks(homeDir, binLinks, mergedBinds); err != nil {
+			cleanupEarly()
+			return nil, fmt.Errorf("stage host agent links: %w", err)
+		}
+		mergedBinds = append(mergedBinds, agentBinds...)
+		agentPathDirs = append(agentPathDirs, pathDirs...)
+	}
+
 	ctrl := fusefs.NewController(fusefs.ControllerConfig{
 		ServerURL:      cfg.ServerURL,
 		AuthToken:      cfg.AuthToken,
@@ -155,12 +247,10 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 	}
 
 	// Kiri/Docker/Podman bind-mount this FUSE directory into a container
-	// that typically runs as uid 0. Without allow_other, Kiri 0.2.2 fails
-	// container create with "File exists (os error 17)". Requires
-	// user_allow_other in /etc/fuse.conf.
+	// that typically runs as a different daemon/container UID. Without allow_other,
+	// Kiri/Docker fail or get EACCES. Requires user_allow_other in /etc/fuse.conf.
 	mountOpts := fusefs.MountOptions{}
-	switch cfg.DriverName {
-	case "oci", "kiri", "docker", "podman":
+	if drv.Name() == "oci" {
 		mountOpts.AllowOther = true
 	}
 	mnt, err := fusefs.MountFUSE(mountDir, ctrl, mountOpts)
@@ -170,12 +260,9 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		return nil, fmt.Errorf("mount FUSE %s: %w", mountDir, err)
 	}
 
-	drv, err := SelectDriver(cfg.DriverName, cfg.OCIRuntime)
-	if err != nil {
-		_ = mnt.Unmount()
-		_ = ctrl.Close()
-		cleanupEarly()
-		return nil, err
+	resolvedOCIRuntime := cfg.OCIRuntime
+	if resolvedOCIRuntime == "" && (resolvedDriver == "kiri" || resolvedDriver == "docker" || resolvedDriver == "podman") {
+		resolvedOCIRuntime = resolvedDriver
 	}
 
 	var hostTunnelToken string
@@ -183,6 +270,44 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		hostTunnelToken = cfg.HostTunnelToken
 		if hostTunnelToken == "" {
 			hostTunnelToken = cfg.AuthToken
+		}
+	}
+
+	extraEnv := make(map[string]string, len(cfg.ExtraEnv)+4)
+	for k, v := range cfg.ExtraEnv {
+		extraEnv[k] = v
+	}
+	if cfg.Phase != "" {
+		if _, exists := extraEnv[bashproxy.EnvPhase]; !exists {
+			extraEnv[bashproxy.EnvPhase] = cfg.Phase
+		}
+	}
+	agentPrefixes := append([]string(nil), cfg.AIAgentPrefixes...)
+	if len(mergedBinds) > len(cfg.ExtraBinds) {
+		hasDefault := false
+		for _, p := range agentPrefixes {
+			if cleanGuestSlash(p) == DefaultGuestAgentRoot {
+				hasDefault = true
+				break
+			}
+		}
+		if !hasDefault {
+			agentPrefixes = append(agentPrefixes, DefaultGuestAgentRoot)
+		}
+	}
+	if len(agentPrefixes) > 0 {
+		if _, exists := extraEnv[bashproxy.EnvAgentPrefixes]; !exists {
+			extraEnv[bashproxy.EnvAgentPrefixes] = strings.Join(agentPrefixes, ",")
+		}
+	}
+	if len(cfg.HostLocalPrefixes) > 0 {
+		if _, exists := extraEnv[bashproxy.EnvHostLocalPrefixes]; !exists {
+			extraEnv[bashproxy.EnvHostLocalPrefixes] = strings.Join(cfg.HostLocalPrefixes, ",")
+		}
+	}
+	if len(cfg.HostLocalTools) > 0 {
+		if _, exists := extraEnv[bashproxy.EnvHostLocalTools]; !exists {
+			extraEnv[bashproxy.EnvHostLocalTools] = strings.Join(cfg.HostLocalTools, ",")
 		}
 	}
 
@@ -197,15 +322,16 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		GuestWorkspace:           cfg.GuestWorkspace,
 		HostMetrics:              ctrl.HostMetrics(),
 		Limits:                   cfg.Limits,
-		ExtraEnv:                 cfg.ExtraEnv,
+		ExtraEnv:                 extraEnv,
 		EnableSeccomp:            cfg.EnableSeccomp,
-		OCIRuntime:               cfg.OCIRuntime,
+		OCIRuntime:               resolvedOCIRuntime,
 		OCIImage:                 cfg.OCIImage,
 		OCISocket:                cfg.OCISocket,
 		OCINetwork:               cfg.OCINetwork,
 		OCIUserns:                cfg.OCIUserns,
 		OCIUser:                  cfg.OCIUser,
-		ExtraBinds:               cfg.ExtraBinds,
+		ExtraBinds:               mergedBinds,
+		ExtraPathDirs:            agentPathDirs,
 		FirecrackerBin:           cfg.FirecrackerBin,
 		JailerBin:                cfg.JailerBin,
 		AllowUnjailedFirecracker: cfg.AllowUnjailedFirecracker,
@@ -262,13 +388,14 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 	}
 
 	return &ManagedSession{
-		SessionID:   cfg.SessionID,
-		StateDir:    stateDir,
-		MountDir:    mountDir,
-		ShortRunDir: shortRunDir,
-		Ctrl:        ctrl,
-		Mount:       mnt,
-		Instance:    inst,
+		SessionID:    cfg.SessionID,
+		StateDir:     stateDir,
+		MountDir:     mountDir,
+		ShortRunDir:  shortRunDir,
+		KeepStateDir: cfg.KeepStateDir,
+		Ctrl:         ctrl,
+		Mount:        mnt,
+		Instance:     inst,
 	}, nil
 }
 
@@ -278,14 +405,19 @@ func (m *ManagedSession) Close() error {
 	if m.Instance != nil {
 		_ = m.Instance.Stop(stopCtx)
 	}
+	var unmountErr error
 	if m.Mount != nil {
-		_ = m.Mount.Unmount()
+		unmountErr = m.Mount.Unmount()
 	}
 	if m.Ctrl != nil {
 		_ = m.Ctrl.Close()
 	}
 	if m.ShortRunDir != "" {
 		_ = os.RemoveAll(m.ShortRunDir)
+	}
+	// Only remove StateDir after FUSE unmount succeeds so we never recurse into a live mount.
+	if !m.KeepStateDir && unmountErr == nil && m.StateDir != "" {
+		_ = os.RemoveAll(m.StateDir)
 	}
 	return nil
 }

@@ -1,6 +1,6 @@
-# Exec venue 策略讨论汇总（2026-11-29）
+# Exec venue 策略设计与实现状态（2026-11-29）
 
-本文汇总 2026-11-29 对 fuse-box 执行位置、路径分档、环境变量透传和 argv 改写的讨论。文中的策略是约定，尚未实现。对照实现时，以当时代码为准，不要把本文当成已落地行为。
+本文记录 fuse-box 执行位置（container vs host push-down vs fail-fast reject）、四档路径模型、环境变量四分法、stage 切换与 argv/shell 改写策略。相关策略现已在 Go 实现及 Rust guest 端完成核心落地（以仓库代码与测试为准）。
 
 相关背景见 [architecture-design.md](architecture-design.md) 和 [fuse-remote-exec-design.md](fuse-remote-exec-design.md)。
 
@@ -132,25 +132,29 @@ Vivado 这类主机工具还取决于 `fusebox-agent` 跑在哪一层。进程�
 - 主机本地工具可以访问其安装目录和设备，但必须经过 PathRules 和命令策略。
 - 任务阶段里，既不是 AI agent 自己的、又不是「只属于容器镜像」的命令，缺省走 fuse agent。
 
-## 当前实现中的缺口
+## 已落地实现与关键决策（2026-11-29）
 
-这些是讨论时对照代码和 VNA 会话看到的现状，供实现时核对。
+以下各项已对照前文规则与边界完成实现与单元测试/集成测试：
 
-- `internal/bashproxy/proxy.go` 的 `alwaysPushDownTools` 包含 `git`、`rg`、`npm`、`pnpm`、`yarn`、`cargo`、`rustc`、`go`、`python`、`python3`、`pytest`、`node`、`npx` 和一批格式化工具，但不包含 `bun`。
-- `internal/bashproxy/shims.go` 的 `DefaultShimNames` 包含 `bash`、`sh`、`git`、`rg`、`npm`、`pnpm`、`yarn`、格式化工具和 sysvirt 工具，但不包含 `python`、`python3`、`node`、`bun`、`cargo`、`go`、`rustc`。没有 shim 的工具可以直接在容器里 exec，从而绕过 push-down 策略。
-- `runShimTool` 忽略路径，始终下放。
-- `bash -c` 在 cwd 位于 `/workspace`、命令文本包含工作区挂载路径、或首个工具属于 `alwaysPushDownTools` 时下放。
-- `translateGuestWorkspaceRefs` 会改写命令和 argv 里的 `/workspace`，不一定改写环境变量的值。现有翻译需要覆盖 Windows 盘符、UNC、`\\?\` 和 WSL 路径形式，但不能把容器里的 bash 字符串交给 PowerShell。
-- `assembleExecEnv` 先合并 `PassHostEnvKeys`（包括 `PATH`、`HOME`、`CARGO_HOME`、`GOPATH` 等），再经过 `FilterEnv`，最后加 `FixedEnv`。`FilterEnv` 会丢掉 guest 的 `PATH`、`LD_*`、`NODE_OPTIONS`。`HOME` 和 `VIRTUAL_ENV` 可以穿过。
-- FUSE 层实现了 `NodeSymlinker`，没有 `NodeLinker`。协议有 `fs.symlink`，没有 `fs.link`。
+1. **统一 `DefaultShimNames` 与默认规则 (`internal/bashproxy/shims.go`, `venue.go`, `rust/crates/proxy-bash/src/venue.rs`)**：
+   - `DefaultShimNames` 已覆盖 `bash`、`sh`、`git`、`rg`、`find`、`dotnet`、`npm`、`pnpm`、`yarn`、`bun`、`node`、`npx`、`python`、`python3`、`pip`、`pip3`、`pytest`、`cargo`、`rustc`、`go`、`prettier`、`eslint`、`clang-format`、`openocd`、`xsdb`、`vivado`、`dfu-util`、`pyocd`、`esptool`、`esptool.py`、`pwsh`、`powershell` 及 sysvirt 工具。
+   - `proxy-bash` 在未设置 `FUSEBOX_CONTROL_SOCK` 时默认 fail-closed（`exit 126`），仅在显式 `FUSEBOX_ALLOW_LOCAL_FALLBACK=1` 时退回本地执行。
+2. **`ClassifyVenue` 三路分流与混合 `/tmp` 处理**：
+   - `phase == "setup"`（通过 `fusebox-sandbox --phase setup`、env `FUSEBOX_PHASE=setup` 或 `ctrl.sock` `set_venue_config` 切换）时全部留在容器内执行；`task` 阶段缺省下放到 `fusebox-agent`。
+   - **容器专属保留**：target-path env vars 指向 `/home/sandbox` 或 `--agent-prefix`、AI agent CLI/前缀、`apt*`/`dpkg*`/`systemctl`/`claude`/`codex`/`agy`/`cursor-agent`、以及显式容器路径可执行文件（如 `/usr/bin/python3`）或纯 `/tmp`、`/etc`、`/usr`、`/var`、`/proc`、`/sys` 操作。
+   - **混合 `/workspace` + `/tmp`**：若整条命令仅使用 `cp`/`mv`/`cat`/`diff`/`sed`/`grep`/`find` 等通用文件工具，留在容器内通过 FUSE + 本地 `/tmp` 直接完成；若主体下放工具或主机本地工具显式引用容器 `/tmp/...`，立即在 guest 端失败（`exit 126`）并提示迁移到 `/workspace/.fusebox-tmp`。
+   - **direct `argv` vs `shell`**：无 shell 元字符且不含前导 `VAR=val` / builtin / `env` 时，下放使用 `Shell: "none"` 与 direct `Argv`；`VAR=val cmd` 及含 shell 语法的命令使用 `PreferredShell: "bash"`；PowerShell 命令使用 `pwsh`。Windows 宿主缺少 Git Bash 时 `shell="bash"` 返回 `ENOTSUP`，禁止回落到 PowerShell。
+3. **环境变量四分法与会话级隔离 `HOME` (`internal/agent/agent.go`, `exec_handlers.go`, `internal/policy/engine.go`)**：
+   - `fusebox-agent` 缺省对每个会话启用隔离 `HOME` / `USERPROFILE` / `APPDATA` / `LOCALAPPDATA` / `TMPDIR` / `TEMP` / `TMP` 与 `XDG_*`（可通过 `--disable-session-home-isolation` 关闭），并默认透传精简后的只读 toolchain 定位键（`PATH`/`Path`, `PATHEXT`, `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PROGRAMFILES`, `PROGRAMFILES(X86)`, `GOROOT`, `RUSTUP_HOME`, `DOTNET_ROOT`, `LANG`, `LC_ALL`, `TZ`）。
+   - task 阶段无 workspace `.venv` / workspace `PIP_TARGET` 时自动注入 `PIP_REQUIRE_VIRTUALENV=1`，且 `checkPkgInstallGuard` 拦截 `pip install --user` 与全局 `npm/pnpm/yarn/bun install -g`（可通过 `--disable-pkg-guard` 关闭）。
+   - `translateHostEnv` 与 `translateGuestWorkspaceRefs` 同时完成 `/workspace` 边界改写、Windows `.venv/bin/<tool>` -> `.venv\Scripts\<tool>.exe` 回退、`/dev/null` -> `NUL`、`/proc/*` -> `ENOTSUP`，并按目标操作系统使用 `:` 或 `;` 拼接多段路径环境变量。
+4. **FUSE 硬链接与双端完整性**：
+   - 协议新增 `fs.link` (`LinkRequest`)；Go `fusefs` 实现 `fs.NodeLinker` (`remoteNode.Link`)；`fusebox-agent` 实现 `handleFSLink`（受 `PathRules` 与 workspace root confinement 约束）。
+   - Rust `fusebox-fused` 与 `fusebox-protocol` 已补齐 `fs.symlink`、`fs.link`、`fs.set_mode`、`WriteBuf` inode 路径跟踪（rename 后仍刷写到新路径）、超过 `max_chunk_bytes` 的分块 `commit`、原子 `fs.create`（消除 `O_EXCL` TOCTOU）、`O_TRUNC` mtime/mode 预填充以及 `O_APPEND` 透传。
+5. **缺省复用宿主机已安装 AI Agent 二进制（`internal/sandbox/host_agents.go`）**：
+   - `fusebox-sandbox` 默认开启 `--mount-host-agents=true`：自动发现 VPS/WSL 宿主机已安装的 `claude`、`cursor-agent`、`codex`、`agy` 及其窄版本目录（如 `~/.local/share/claude`、`~/.local/share/cursor-agent`、`~/.bun`，以及 JS 入口所需的 Node 运行时），以只读可执行方式挂到 `/opt/fusebox/agents/<name>`，并在会话私有的 `/home/sandbox/.local/bin` 建立符号链接。
+   - `/opt/fusebox/agents` 已加入 Go/Rust 默认 `AIAgentPrefixes`；严禁绑定整个宿主机 `$HOME`、严禁实时共享宿主 `~/.claude`、严禁挂载到 `noexec` 的 `/tmp`，并自动校验宿主机 `ST_NOEXEC` 与 userns / `--oci-user` 可执行权限（缺权限时给出 `chmod -R a+rX` 提示）。
 
-## 讨论中已倾向、但实现前仍可再确认的点
+## 尚未完全对称 / 后续可按需增强的点
 
-- `/home/sandbox` 单独作为会话私有的 agent 区，采用会话目录 bind，而不是每次都用纯 tmpfs 再重新注入 Claude 配置。
-- 任务阶段缺省下放到 fuse agent。例外是 AI agent 自己的工作，以及目标明显只属于容器镜像的命令。
-- 下放优先用 argv 直接 exec。需要 shell 时用 bash，不用 PowerShell，除非命令本身要求 PowerShell。
-- 阶段用显式会话 flag 或 `FUSEBOX_PHASE` 切换。
-- AI agent 前缀做成可配置名单。
-- 如何认定「只属于容器镜像」仍要收紧，避免把 `apt` 一类命令误放到 Windows 主机上，也避免把 `vivado` 留在容器里。
-
-本文只定需求和边界，不包含实现计划或补丁。
+- **跨 WSL2 NAT 联调**：当前 `fusebox-sandbox` 主动拨号 `--server ws://...`；跨 Windows 防火墙（WSL2 NAT）直连宿主 `172.19.0.1` 需用户放行对应端口或启用 WSL2 mirrored networking / SSH 反向转发。

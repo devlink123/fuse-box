@@ -142,6 +142,7 @@ var (
 	_ fs.NodeRenamer    = (*remoteNode)(nil)
 	_ fs.NodeReadlinker = (*remoteNode)(nil)
 	_ fs.NodeSymlinker  = (*remoteNode)(nil)
+	_ fs.NodeLinker     = (*remoteNode)(nil)
 	_ fs.NodeStatfser   = (*remoteNode)(nil)
 )
 
@@ -241,9 +242,10 @@ func (n *remoteNode) Getattr(ctx context.Context, fh fs.FileHandle, out *fuse.At
 func (n *remoteNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	vp := n.getPath()
 	var attr protocol.FileAttr
+	wfh, isBuf := fh.(*writeBufHandle)
 
 	if sz, ok := in.GetSize(); ok {
-		if wfh, isBuf := fh.(*writeBufHandle); isBuf {
+		if isBuf {
 			wfh.truncate(int(sz))
 		} else {
 			err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSTruncate, protocol.TruncateRequest{
@@ -259,19 +261,39 @@ func (n *remoteNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.Set
 	}
 
 	if mtime, ok := in.GetMTime(); ok {
-		err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSSetMtime, protocol.SetMtimeRequest{
-			Path:    vp,
-			MtimeNs: mtime.UnixNano(),
-		}, &attr)
-		if err != nil {
-			return protocol.ToSyscallErrno(err)
+		if isBuf {
+			wfh.mu.Lock()
+			dirty := wfh.dirty
+			if dirty {
+				wfh.pendingMtimeNs = mtime.UnixNano()
+			}
+			wfh.mu.Unlock()
+			if !dirty {
+				err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSSetMtime, protocol.SetMtimeRequest{
+					Path:    vp,
+					MtimeNs: mtime.UnixNano(),
+				}, &attr)
+				if err != nil {
+					return protocol.ToSyscallErrno(err)
+				}
+				n.ctrl.Cache().InvalidatePath(vp)
+				n.ctrl.Cache().PutAttr(vp, attr)
+			}
+		} else {
+			err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSSetMtime, protocol.SetMtimeRequest{
+				Path:    vp,
+				MtimeNs: mtime.UnixNano(),
+			}, &attr)
+			if err != nil {
+				return protocol.ToSyscallErrno(err)
+			}
+			n.ctrl.Cache().InvalidatePath(vp)
+			n.ctrl.Cache().PutAttr(vp, attr)
 		}
-		n.ctrl.Cache().InvalidatePath(vp)
-		n.ctrl.Cache().PutAttr(vp, attr)
 	}
 
 	if mode, ok := in.GetMode(); ok {
-		if wfh, isBuf := fh.(*writeBufHandle); isBuf {
+		if isBuf {
 			wfh.mu.Lock()
 			wfh.mode = mode
 			wfh.mu.Unlock()
@@ -288,6 +310,24 @@ func (n *remoteNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.Set
 	}
 
 	// Ignore chown: guest uid/gid are always the sandbox user (design: "属主与组：一律返回 VM 内运行用户的身份").
+	if isBuf && attr.Path == "" {
+		wfh.mu.Lock()
+		sz := len(wfh.buf)
+		md := wfh.mode
+		mt := wfh.pendingMtimeNs
+		wfh.mu.Unlock()
+		out.Attr.Ino = n.inodes.inoFor(vp)
+		out.Attr.Mode = syscall.S_IFREG | (md & 0777)
+		out.Attr.Size = uint64(sz)
+		out.Attr.Uid = n.uid
+		out.Attr.Gid = n.gid
+		out.Attr.Nlink = 1
+		if mt > 0 {
+			out.Attr.Mtime = uint64(mt / 1e9)
+			out.Attr.Mtimensec = uint32(mt % 1e9)
+		}
+		return 0
+	}
 	if attr.Path == "" {
 		var err error
 		attr, err = n.ctrl.Stat(ctx, vp)
@@ -376,8 +416,14 @@ func (n *remoteNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uin
 	// Truncating overwrite path: buffer in memory and commit via atomic temp-file + rename (fs.write_all) on Flush!
 	if (flags & syscall.O_TRUNC) != 0 {
 		expectedMtime := n.ctrl.Cache().LastReadMtime(vp)
+		if expectedMtime == 0 {
+			if stAttr, stErr := n.ctrl.Stat(ctx, vp); stErr == nil {
+				expectedMtime = stAttr.MtimeNs
+			}
+		}
 		return &writeBufHandle{
 			ctrl:            n.ctrl,
+			node:            n,
 			vpath:           vp,
 			mode:            0644,
 			expectedMtimeNs: expectedMtime,
@@ -415,26 +461,25 @@ func (n *remoteNode) Create(ctx context.Context, name string, flags uint32, mode
 	}
 	cp := n.childPath(name)
 	excl := (flags & syscall.O_EXCL) != 0
-	if excl {
-		if _, err := n.ctrl.Stat(ctx, cp); err == nil {
-			return nil, nil, 0, syscall.EEXIST
-		}
-	}
 
-	// Commit an initial empty atomic file so directory entry exists immediately, then buffer subsequent writes for atomic Flush.
-	var writeResp protocol.WriteAllResponse
-	err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "create-"+uuid.NewString(), protocol.MethodFSWriteAll, protocol.WriteAllRequest{
+	// Atomically create on host (honoring O_EXCL without TOCTOU), release the empty handle,
+	// and buffer subsequent small writes for single-RTT atomic Flush.
+	var createResp protocol.CreateResponse
+	err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSCreate, protocol.CreateRequest{
 		Path: cp,
-		Data: []byte{},
 		Mode: mode,
-	}, &writeResp)
+		Excl: excl,
+	}, &createResp)
 	if err != nil {
 		return nil, nil, 0, protocol.ToSyscallErrno(err)
 	}
+	if createResp.HandleID != "" {
+		_ = n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSClose, protocol.HandleRequest{HandleID: createResp.HandleID}, nil)
+	}
 	n.ctrl.Cache().InvalidatePath(cp)
-	n.ctrl.Cache().PutAttr(cp, writeResp.Attr)
+	n.ctrl.Cache().PutAttr(cp, createResp.Attr)
 
-	n.fillFuseAttr(writeResp.Attr, &out.Attr)
+	n.fillFuseAttr(createResp.Attr, &out.Attr)
 	child := &remoteNode{
 		ctrl:   n.ctrl,
 		inodes: n.inodes,
@@ -442,12 +487,13 @@ func (n *remoteNode) Create(ctx context.Context, name string, flags uint32, mode
 		gid:    n.gid,
 		vpath:  cp,
 	}
-	inode := n.NewInode(ctx, child, n.stableAttr(writeResp.Attr))
+	inode := n.NewInode(ctx, child, n.stableAttr(createResp.Attr))
 	fh := &writeBufHandle{
 		ctrl:            n.ctrl,
+		node:            child,
 		vpath:           cp,
 		mode:            mode,
-		expectedMtimeNs: writeResp.Attr.MtimeNs,
+		expectedMtimeNs: createResp.Attr.MtimeNs,
 	}
 	return inode, fh, fuse.FOPEN_DIRECT_IO, 0
 }
@@ -559,6 +605,35 @@ func (n *remoteNode) Symlink(ctx context.Context, target, name string, out *fuse
 		uid:    n.uid,
 		gid:    n.gid,
 		vpath:  cp,
+	}
+	return n.NewInode(ctx, child, n.stableAttr(attr)), 0
+}
+
+func (n *remoteNode) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	targetNode, ok := target.(*remoteNode)
+	if !ok {
+		return nil, syscall.EXDEV
+	}
+	oldPath := targetNode.getPath()
+	newPath := n.childPath(name)
+	var attr protocol.FileAttr
+	err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "link-"+uuid.NewString(), protocol.MethodFSLink, protocol.LinkRequest{
+		OldPath: oldPath,
+		NewPath: newPath,
+	}, &attr)
+	if err != nil {
+		return nil, protocol.ToSyscallErrno(err)
+	}
+	n.ctrl.Cache().InvalidatePath(oldPath)
+	n.ctrl.Cache().InvalidatePath(newPath)
+	n.ctrl.Cache().PutAttr(newPath, attr)
+	n.fillFuseAttr(attr, &out.Attr)
+	child := &remoteNode{
+		ctrl:   n.ctrl,
+		inodes: n.inodes,
+		uid:    n.uid,
+		gid:    n.gid,
+		vpath:  newPath,
 	}
 	return n.NewInode(ctx, child, n.stableAttr(attr)), 0
 }
@@ -719,13 +794,22 @@ func (h *remoteReadHandle) Release(ctx context.Context) syscall.Errno {
 
 type writeBufHandle struct {
 	ctrl            *Controller
+	node            *remoteNode
 	vpath           string
 	mode            uint32
 	expectedMtimeNs int64
 
-	mu    sync.Mutex
-	buf   []byte
-	dirty bool
+	mu             sync.Mutex
+	buf            []byte
+	dirty          bool
+	pendingMtimeNs int64
+}
+
+func (h *writeBufHandle) currentPath() string {
+	if h.node != nil {
+		return h.node.getPath()
+	}
+	return h.vpath
 }
 
 var (
@@ -786,27 +870,105 @@ func (h *writeBufHandle) commit(ctx context.Context) syscall.Errno {
 	payload := make([]byte, len(h.buf))
 	copy(payload, h.buf)
 	expMt := h.expectedMtimeNs
+	mode := h.mode
+	pendingMtime := h.pendingMtimeNs
 	h.mu.Unlock()
 
-	var resp protocol.WriteAllResponse
-	err := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "writeall-"+uuid.NewString(), protocol.MethodFSWriteAll, protocol.WriteAllRequest{
-		Path:            h.vpath,
-		Data:            payload,
-		Mode:            h.mode,
-		ExpectedMtimeNs: expMt,
-	}, &resp)
-	if err != nil {
-		return protocol.ToSyscallErrno(err)
+	vp := h.currentPath()
+	maxChunk := h.ctrl.Capabilities().MaxChunkBytes
+	if maxChunk <= 0 {
+		maxChunk = protocol.DefaultMaxChunkBytes
+	}
+
+	var committedAttr protocol.FileAttr
+	if len(payload) <= maxChunk {
+		var resp protocol.WriteAllResponse
+		err := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "writeall-"+uuid.NewString(), protocol.MethodFSWriteAll, protocol.WriteAllRequest{
+			Path:            vp,
+			Data:            payload,
+			Mode:            mode,
+			ExpectedMtimeNs: expMt,
+		}, &resp)
+		if err != nil {
+			return protocol.ToSyscallErrno(err)
+		}
+		committedAttr = resp.Attr
+	} else {
+		// Stream payloads exceeding MaxChunkBytes in 256 KiB chunks via open + write_at + flush + close.
+		if expMt > 0 {
+			var tAttr protocol.FileAttr
+			if tErr := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "", protocol.MethodFSTruncate, protocol.TruncateRequest{
+				Path:            vp,
+				Size:            0,
+				ExpectedMtimeNs: expMt,
+			}, &tAttr); tErr != nil {
+				rpcErr := protocol.AsRPCError(tErr)
+				if rpcErr.Errno != protocol.ErrnoNOENT {
+					return protocol.ToSyscallErrno(tErr)
+				}
+			}
+		}
+		var openResp protocol.OpenResponse
+		if oErr := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "", protocol.MethodFSOpen, protocol.OpenRequest{
+			Path:  vp,
+			Flags: "wronly|create|trunc",
+			Mode:  mode,
+		}, &openResp); oErr != nil {
+			return protocol.ToSyscallErrno(oErr)
+		}
+		hid := openResp.HandleID
+		closeHandle := func() {
+			_ = h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "", protocol.MethodFSClose, protocol.HandleRequest{HandleID: hid}, nil)
+		}
+		for off := 0; off < len(payload); off += maxChunk {
+			end := off + maxChunk
+			if end > len(payload) {
+				end = len(payload)
+			}
+			var wResp protocol.WriteAtResponse
+			if wErr := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "", protocol.MethodFSWriteAt, protocol.WriteAtRequest{
+				HandleID: hid,
+				Offset:   int64(off),
+				Data:     payload[off:end],
+			}, &wResp); wErr != nil {
+				closeHandle()
+				return protocol.ToSyscallErrno(wErr)
+			}
+		}
+		if fErr := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "", protocol.MethodFSFlush, protocol.HandleRequest{HandleID: hid}, nil); fErr != nil {
+			closeHandle()
+			return protocol.ToSyscallErrno(fErr)
+		}
+		closeHandle()
+		h.ctrl.Cache().InvalidatePath(vp)
+		if stAttr, sErr := h.ctrl.Stat(ctx, vp); sErr == nil {
+			committedAttr = stAttr
+		}
+	}
+
+	if pendingMtime > 0 {
+		var mAttr protocol.FileAttr
+		if mErr := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "", protocol.MethodFSSetMtime, protocol.SetMtimeRequest{
+			Path:    vp,
+			MtimeNs: pendingMtime,
+		}, &mAttr); mErr == nil && mAttr.Path != "" {
+			committedAttr = mAttr
+		}
 	}
 
 	h.mu.Lock()
 	h.dirty = false
-	h.expectedMtimeNs = resp.Attr.MtimeNs
+	h.pendingMtimeNs = 0
+	if committedAttr.MtimeNs > 0 {
+		h.expectedMtimeNs = committedAttr.MtimeNs
+	}
 	h.mu.Unlock()
 
-	h.ctrl.Cache().InvalidatePath(h.vpath)
-	h.ctrl.Cache().PutAttr(h.vpath, resp.Attr)
-	h.ctrl.Cache().PutContent(h.vpath, payload, resp.Attr.MtimeNs)
+	h.ctrl.Cache().InvalidatePath(vp)
+	if committedAttr.Path != "" {
+		h.ctrl.Cache().PutAttr(vp, committedAttr)
+		h.ctrl.Cache().PutContent(vp, payload, committedAttr.MtimeNs)
+	}
 	return 0
 }
 

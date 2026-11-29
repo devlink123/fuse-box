@@ -62,6 +62,7 @@ type ControlRequest struct {
 	TimeoutMs      int64                             `json:"timeout_ms,omitempty"`
 	IdempotencyKey string                            `json:"idempotency_key,omitempty"`
 	Report         *protocol.AuditReportNotification `json:"report,omitempty"`
+	VenueConfig    *protocol.ExecVenueConfig         `json:"venue_config,omitempty"`
 }
 
 // ControlStreamFrame is streamed from Controller back to proxy-bash over the Unix socket.
@@ -78,11 +79,12 @@ type ControlStreamFrame struct {
 }
 
 type SysSnapshotResult struct {
-	SessionID      string                `json:"session_id"`
-	WorkspaceMount string                `json:"workspace_mount"`
-	Capabilities   protocol.Capabilities `json:"capabilities"`
-	HostMetrics    protocol.HostMetrics  `json:"host_metrics"`
-	Processes      []pidmap.Entry        `json:"processes"`
+	SessionID      string                    `json:"session_id"`
+	WorkspaceMount string                    `json:"workspace_mount"`
+	Capabilities   protocol.Capabilities     `json:"capabilities"`
+	HostMetrics    protocol.HostMetrics      `json:"host_metrics"`
+	Processes      []pidmap.Entry            `json:"processes"`
+	VenueConfig    *protocol.ExecVenueConfig `json:"venue_config,omitempty"`
 }
 
 // Controller coordinates the guest WebSocket tunnel, layered FUSE cache, virtual PID table, synthetic /proc, and proxy-bash socket.
@@ -96,6 +98,7 @@ type Controller struct {
 	mu            sync.RWMutex
 	caps          protocol.Capabilities
 	metrics       protocol.HostMetrics
+	venueOverride *protocol.ExecVenueConfig
 	subs          map[string]*execSubscriber
 	orphanOutputs map[string][]protocol.ExecOutputNotification
 	orphanExits   map[string]protocol.ExecExitNotification
@@ -290,8 +293,26 @@ func (c *Controller) handleNotification(env *protocol.Envelope) {
 
 // High-level cached filesystem helpers shared by FUSE nodes and batch prefetch.
 
+func normalizeGuestVirtual(vpath string) (string, error) {
+	if strings.ContainsRune(vpath, 0) {
+		return "", protocol.NewErrnoError(protocol.ErrnoINVAL, "null byte in path")
+	}
+	if strings.Contains(vpath, `\`) {
+		return "", protocol.NewErrnoError(protocol.ErrnoINVAL, "backslash not allowed in guest virtual path")
+	}
+	for _, seg := range strings.Split(vpath, "/") {
+		if seg == ".." {
+			return "", protocol.NewErrnoError(protocol.ErrnoACCES, "parent directory traversal '..' is forbidden")
+		}
+	}
+	return path.Clean("/" + strings.TrimPrefix(vpath, "/")), nil
+}
+
 func (c *Controller) Stat(ctx context.Context, vpath string) (protocol.FileAttr, error) {
-	vpath = path.Clean("/" + strings.TrimPrefix(vpath, "/"))
+	vpath, err := normalizeGuestVirtual(vpath)
+	if err != nil {
+		return protocol.FileAttr{}, err
+	}
 	if c.client.State() == transport.StateExpired {
 		return protocol.FileAttr{}, protocol.NewErrnoError(protocol.ErrnoNOTCONN, "mount expired")
 	}
@@ -303,7 +324,7 @@ func (c *Controller) Stat(ctx context.Context, vpath string) (protocol.FileAttr,
 	}
 
 	var attr protocol.FileAttr
-	err := c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodFSStat, protocol.StatRequest{Path: vpath}, &attr)
+	err = c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodFSStat, protocol.StatRequest{Path: vpath}, &attr)
 	if err != nil {
 		rpcErr := protocol.AsRPCError(err)
 		if rpcErr.Errno == protocol.ErrnoNOENT {
@@ -319,7 +340,10 @@ func (c *Controller) PrefetchBatchStat(ctx context.Context, vpaths []string) (ma
 	var missing []string
 	out := make(map[string]*protocol.FileAttr, len(vpaths))
 	for _, p := range vpaths {
-		np := path.Clean("/" + strings.TrimPrefix(p, "/"))
+		np, err := normalizeGuestVirtual(p)
+		if err != nil {
+			return nil, err
+		}
 		if c.cache.IsNegative(np) {
 			out[np] = nil
 			continue
@@ -354,7 +378,10 @@ func (c *Controller) PrefetchBatchStat(ctx context.Context, vpaths []string) (ma
 }
 
 func (c *Controller) ListDir(ctx context.Context, vpath string) ([]protocol.DirEntry, error) {
-	vpath = path.Clean("/" + strings.TrimPrefix(vpath, "/"))
+	vpath, err := normalizeGuestVirtual(vpath)
+	if err != nil {
+		return nil, err
+	}
 	if c.client.State() == transport.StateExpired {
 		return nil, protocol.NewErrnoError(protocol.ErrnoNOTCONN, "mount expired")
 	}
@@ -469,6 +496,12 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 			active = c.pids.ActiveEntries()
 		}
 		c.refreshVProc()
+		c.mu.RLock()
+		venueCfg := c.venueOverride
+		if venueCfg == nil {
+			venueCfg = c.caps.ExecVenue
+		}
+		c.mu.RUnlock()
 		_ = enc.Encode(ControlStreamFrame{
 			Kind: "snapshot",
 			Snapshot: &SysSnapshotResult{
@@ -477,8 +510,20 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 				Capabilities:   c.Capabilities(),
 				HostMetrics:    m,
 				Processes:      active,
+				VenueConfig:    venueCfg,
 			},
 		})
+
+	case "set_venue_config":
+		if req.VenueConfig == nil {
+			_ = enc.Encode(ControlStreamFrame{Kind: "error", Errno: protocol.ErrnoINVAL, Message: "venue_config is required"})
+			return
+		}
+		cp := *req.VenueConfig
+		c.mu.Lock()
+		c.venueOverride = &cp
+		c.mu.Unlock()
+		_ = enc.Encode(ControlStreamFrame{Kind: "ok"})
 
 	case "kill_vpid":
 		ent, ok := c.pids.LookupVPID(req.VPID)

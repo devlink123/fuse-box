@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -107,6 +108,9 @@ func syncOnePortableFile(srcRoot, dstRoot, rel string, baseline, updated map[str
 	if err != nil {
 		return err
 	}
+	if filepath.ToSlash(rel) == "settings.json" {
+		srcData = sanitizeClaudeSettingsForLinuxSandbox(srcData)
+	}
 	srcSum := sha256.Sum256(srcData)
 
 	dstPath := filepath.Join(dstRoot, rel)
@@ -130,4 +134,27 @@ func syncOnePortableFile(srcRoot, dstRoot, rel string, baseline, updated map[str
 	}
 	updated[rel] = srcSum
 	return nil
+}
+
+// sanitizeClaudeSettingsForLinuxSandbox removes Windows-only settings keys (such as
+// CLAUDE_CODE_USE_POWERSHELL_TOOL) when staging ~/.claude/settings.json into a Linux sandbox.
+func sanitizeClaudeSettingsForLinuxSandbox(raw []byte) []byte {
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return raw
+	}
+	envMap, ok := parsed["env"].(map[string]any)
+	if !ok {
+		return raw
+	}
+	if _, exists := envMap["CLAUDE_CODE_USE_POWERSHELL_TOOL"]; !exists {
+		return raw
+	}
+	delete(envMap, "CLAUDE_CODE_USE_POWERSHELL_TOOL")
+	parsed["env"] = envMap
+	cleaned, err := json.MarshalIndent(parsed, "", "  ")
+	if err != nil {
+		return raw
+	}
+	return append(cleaned, '\n')
 }

@@ -5,5 +5,6 @@ pub mod runner;
 pub mod shell;
 pub mod sysvirt;
 pub mod term;
+pub mod venue;
 
 pub use runner::{Env, Runner};

@@ -155,7 +155,9 @@ func TestLiveFUSEKiriWorkspaceAndShims(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer auditLogger.Close()
-	polEngine := policy.NewEngine(policy.DefaultConfig(), nil)
+	polCfg := policy.DefaultConfig()
+	polCfg.AllowedPorts = []int{devPort}
+	polEngine := policy.NewEngine(polCfg, nil)
 
 	hostAgent, err := agent.New(agent.Config{
 		ListenAddr:    "127.0.0.1:0",

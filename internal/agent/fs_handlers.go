@@ -104,12 +104,8 @@ func (a *Agent) handleFSBatchStat(ctx context.Context, sess *sessionState, env *
 		}
 		attr, err := a.statVirtual(p)
 		if err != nil {
-			rpcErr := protocol.AsRPCError(err)
-			if rpcErr.Errno == protocol.ErrnoNOENT {
-				out[p] = nil
-				continue
-			}
-			return nil, err
+			out[p] = nil
+			continue
 		}
 		attrCopy := attr
 		out[p] = &attrCopy
@@ -726,7 +722,7 @@ func (a *Agent) handleFSFlush(_ context.Context, sess *sessionState, env *protoc
 	h, ok := sess.handles[req.HandleID]
 	sess.mu.Unlock()
 	if !ok {
-		return map[string]bool{"flushed": true}, nil
+		return nil, protocol.NewErrnoError(protocol.ErrnoNOENT, "invalid file handle")
 	}
 	if h.writable {
 		if err := h.file.Sync(); err != nil {
@@ -1135,4 +1131,53 @@ func (a *Agent) handleFSSetMode(ctx context.Context, sess *sessionState, env *pr
 	}
 	a.auditFSWrite(sess, "fs.set_mode", norm, fmt.Sprintf("mode=%o", req.Mode&0777), 0, nil, start)
 	return a.buildAttr(norm, info), nil
+}
+
+func (a *Agent) handleFSLink(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	if cached, ok := a.lookupIdem(sess, env.IdempotencyKey); ok {
+		return cached, nil
+	}
+	start := time.Now()
+	req, err := decodeParams[protocol.LinkRequest](env.Params)
+	if err != nil {
+		return nil, err
+	}
+	if a.cfg.Mapper.IsReadOnly() {
+		return nil, protocol.NewErrnoError(protocol.ErrnoACCES, "workspace is read-only")
+	}
+	oldNorm, oldHost, err := a.cfg.Mapper.ToHostNoFollowFinal(req.OldPath)
+	if err != nil {
+		return nil, err
+	}
+	newNorm, newHost, err := a.cfg.Mapper.ToHostNoFollowFinal(req.NewPath)
+	if err != nil {
+		return nil, err
+	}
+	if oldNorm == "/" || newNorm == "/" {
+		return nil, protocol.NewErrnoError(protocol.ErrnoPERM, "cannot hardlink workspace root")
+	}
+	if err := a.cfg.Policy.CheckRead(ctx, sess.id, oldNorm); err != nil {
+		a.auditFSWrite(sess, "fs.link", oldNorm+" -> "+newNorm, "", 0, err, start)
+		return nil, err
+	}
+	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, newNorm, 0); err != nil {
+		a.auditFSWrite(sess, "fs.link", oldNorm+" -> "+newNorm, "", 0, err, start)
+		return nil, err
+	}
+	if _, err := a.cfg.Mapper.CheckCaseCollision(filepath.Dir(newHost), filepath.Base(newHost), true); err != nil {
+		return nil, err
+	}
+	if err := os.Link(oldHost, newHost); err != nil {
+		err = protocol.ClassifyOSError(err)
+		a.auditFSWrite(sess, "fs.link", oldNorm+" -> "+newNorm, "", 0, err, start)
+		return nil, err
+	}
+	info, err := os.Lstat(newHost)
+	if err != nil {
+		return nil, protocol.ClassifyOSError(err)
+	}
+	attr := a.buildAttr(newNorm, info)
+	a.storeIdem(sess, env.IdempotencyKey, attr)
+	a.auditFSWrite(sess, "fs.link", oldNorm+" -> "+newNorm, "", 0, nil, start)
+	return attr, nil
 }

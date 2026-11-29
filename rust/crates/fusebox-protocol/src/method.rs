@@ -26,6 +26,9 @@ pub const FS_MKDIR: &str = "fs.mkdir";
 pub const FS_RMDIR: &str = "fs.rmdir";
 pub const FS_RENAME: &str = "fs.rename";
 pub const FS_READ_LINK: &str = "fs.read_link";
+pub const FS_SYMLINK: &str = "fs.symlink";
+pub const FS_LINK: &str = "fs.link";
+pub const FS_SET_MODE: &str = "fs.set_mode";
 pub const FS_WATCH_EVENT: &str = "fs.watch_event";
 
 pub const EXEC_START: &str = "exec.start";

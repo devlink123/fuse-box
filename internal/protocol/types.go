@@ -71,6 +71,7 @@ const (
 	MethodFSRename     = "fs.rename"
 	MethodFSReadLink   = "fs.read_link"
 	MethodFSSymlink    = "fs.symlink"
+	MethodFSLink       = "fs.link"
 	MethodFSSetMode    = "fs.set_mode"
 	MethodFSWatchEvent = "fs.watch_event"
 
@@ -162,18 +163,32 @@ type SessionOpenRequest struct {
 	WorkspaceMount string `json:"workspace_mount"`
 }
 
+// ExecVenueConfig carries static and dynamic execution-venue rules negotiated between host and guest.
+type ExecVenueConfig struct {
+	DefaultPhase          string   `yaml:"default_phase,omitempty" json:"default_phase,omitempty"`
+	AIAgentPrefixes       []string `yaml:"ai_agent_prefixes,omitempty" json:"ai_agent_prefixes,omitempty"`
+	ContainerOnlyTools    []string `yaml:"container_only_tools,omitempty" json:"container_only_tools,omitempty"`
+	ContainerOnlyPrefixes []string `yaml:"container_only_prefixes,omitempty" json:"container_only_prefixes,omitempty"`
+	HostLocalTools        []string `yaml:"host_local_tools,omitempty" json:"host_local_tools,omitempty"`
+	HostLocalPrefixes     []string `yaml:"host_local_prefixes,omitempty" json:"host_local_prefixes,omitempty"`
+	IsolateSessionHome    *bool    `yaml:"isolate_session_home,omitempty" json:"isolate_session_home,omitempty"`
+	AllowGlobalPkgInstall bool     `yaml:"allow_global_pkg_install,omitempty" json:"allow_global_pkg_install,omitempty"`
+	PassHostEnvKeys       []string `yaml:"pass_host_env_keys,omitempty" json:"pass_host_env_keys,omitempty"`
+}
+
 type Capabilities struct {
-	ProtocolVersion     string   `json:"protocol_version"`
-	HostOS              string   `json:"host_os"`
-	HostArch            string   `json:"host_arch"`
-	CaseSensitive       bool     `json:"case_sensitive"`
-	WindowsSemantics    bool     `json:"windows_semantics"`
-	MaxChunkBytes       int      `json:"max_chunk_bytes"`
-	SmallFileMaxBytes   int      `json:"small_file_max_bytes"`
-	LargeFileGuardBytes int64    `json:"large_file_guard_bytes"`
-	MaxExecOutputBytes  int      `json:"max_exec_output_bytes"`
-	SupportedShells     []string `json:"supported_shells"`
-	SupportsPTY         bool     `json:"supports_pty,omitempty"`
+	ProtocolVersion     string           `json:"protocol_version"`
+	HostOS              string           `json:"host_os"`
+	HostArch            string           `json:"host_arch"`
+	CaseSensitive       bool             `json:"case_sensitive"`
+	WindowsSemantics    bool             `json:"windows_semantics"`
+	MaxChunkBytes       int              `json:"max_chunk_bytes"`
+	SmallFileMaxBytes   int              `json:"small_file_max_bytes"`
+	LargeFileGuardBytes int64            `json:"large_file_guard_bytes"`
+	MaxExecOutputBytes  int              `json:"max_exec_output_bytes"`
+	SupportedShells     []string         `json:"supported_shells"`
+	SupportsPTY         bool             `json:"supports_pty,omitempty"`
+	ExecVenue           *ExecVenueConfig `json:"exec_venue,omitempty"`
 }
 
 type HostMetrics struct {
@@ -377,6 +392,11 @@ type ReadLinkResponse struct {
 type SymlinkRequest struct {
 	Path   string `json:"path"`
 	Target string `json:"target"`
+}
+
+type LinkRequest struct {
+	OldPath string `json:"old_path"`
+	NewPath string `json:"new_path"`
 }
 
 type SetModeRequest struct {

@@ -246,6 +246,14 @@ func (inv *invocation) terminalSize() (rows, cols uint16) {
 // execRemotePTY runs commandStr on the host attached to a pseudo-terminal: the local terminal is put in raw
 // mode, keystrokes stream as exec.stdin, SIGWINCH becomes exec.resize, and output is written unmodified.
 func (r *Runner) execRemotePTY(commandStr string, argv []string, vCwd string, env []string, inv *invocation, stdout, stderr io.Writer) int {
+	envMap := FilterAndClassifyGuestEnv(env, DefaultVenueConfig(r.WorkspaceMount))
+	return r.execRemotePTYWithConfig(commandStr, argv, vCwd, envMap, env, "auto", inv, stdout, stderr)
+}
+
+func (r *Runner) execRemotePTYWithConfig(commandStr string, argv []string, vCwd string, envMap map[string]string, rawEnv []string, shellMode string, inv *invocation, stdout, stderr io.Writer) int {
+	if shellMode == "" {
+		shellMode = "auto"
+	}
 	conn, err := net.Dial("unix", r.ControlSock)
 	if err != nil {
 		fmt.Fprintf(stderr, "fusebox: host proxy unavailable (%v)\n", err)
@@ -253,7 +261,7 @@ func (r *Runner) execRemotePTY(commandStr string, argv []string, vCwd string, en
 	}
 	defer conn.Close()
 
-	term := lookupEnv(env, "TERM")
+	term := lookupEnv(rawEnv, "TERM")
 	if term == "" {
 		term = os.Getenv("TERM")
 	}
@@ -272,8 +280,8 @@ func (r *Runner) execRemotePTY(commandStr string, argv []string, vCwd string, en
 		Command:        commandStr,
 		Argv:           argv,
 		Cwd:            vCwd,
-		Env:            parseEnvSlice(env),
-		Shell:          "auto",
+		Env:            envMap,
+		Shell:          shellMode,
 		IdempotencyKey: "pbash-pty-" + uuid.NewString(),
 		PTY:            &protocol.PTYOptions{Rows: rows, Cols: cols, Term: term},
 	}); err != nil {

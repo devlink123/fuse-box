@@ -54,16 +54,20 @@ func TestEndToEndCloudCodeWorkflowInsideIsolatedSandbox(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(claudeSrcDir, "CLAUDE.md"), []byte("Always verify build artifacts.\n"), 0600)
 	_ = os.WriteFile(filepath.Join(claudeSrcDir, ".credentials.json"), []byte(`{"oauth":"TOP_SECRET_HOST_CRED"}`), 0600)
 
-	// Build static proxy-bash binary so it runs cleanly inside pivot_root sandbox.
-	repoRoot, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	buildCmd := exec.Command("go", "build", "-o", proxyBashBin, "./cmd/proxy-bash")
-	buildCmd.Dir = repoRoot
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, bErr := buildCmd.CombinedOutput(); bErr != nil {
-		t.Fatalf("build proxy-bash failed: %v\n%s", bErr, string(out))
+	// Build static proxy-bash binary (or use pre-built FUSEBOX_TEST_PROXY_BASH when running cross-compiled binary).
+	if prebuilt := os.Getenv("FUSEBOX_TEST_PROXY_BASH"); prebuilt != "" {
+		proxyBashBin = prebuilt
+	} else {
+		repoRoot, err := filepath.Abs("../..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		buildCmd := exec.Command("go", "build", "-o", proxyBashBin, "./cmd/proxy-bash")
+		buildCmd.Dir = repoRoot
+		buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, bErr := buildCmd.CombinedOutput(); bErr != nil {
+			t.Fatalf("build proxy-bash failed: %v\n%s", bErr, string(out))
+		}
 	}
 
 	// Start a simulated web dev server on the Host PC.
@@ -106,7 +110,12 @@ func TestEndToEndCloudCodeWorkflowInsideIsolatedSandbox(t *testing.T) {
 	}
 	defer auditLogger.Close()
 
-	polEngine := policy.NewEngine(policy.DefaultConfig(), nil)
+	polCfg := policy.DefaultConfig()
+	polCfg.AllowedPorts = []int{devPort}
+	polEngine := policy.NewEngine(polCfg, nil)
+	if polEngine.IsPortAllowed("127.0.0.1", hostPrivatePort) {
+		t.Fatalf("expected unallowlisted port %d to be denied by default policy", hostPrivatePort)
+	}
 
 	hostAgent, err := agent.New(agent.Config{
 		ListenAddr:    "127.0.0.1:0",

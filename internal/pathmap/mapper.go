@@ -390,6 +390,19 @@ func (m *Mapper) SynthesizeMode(name string, info os.FileInfo) (mode uint32, rea
 		return sIFDIR | 0755, false
 	}
 
+	if runtime.GOOS != "windows" && !m.windowsSemantics {
+		// On POSIX hosts with native permissions, preserve real execute/read bits
+		// instead of synthesizing +x on .py/.sh source files (which dirties git diffs on edit).
+		perm := uint32(fm.Perm())
+		if perm == 0 {
+			perm = 0644
+		}
+		if hostRO {
+			perm &^= 0222
+		}
+		return sIFREG | perm, hostRO
+	}
+
 	perm := uint32(0644)
 	if hostRO {
 		perm = 0444

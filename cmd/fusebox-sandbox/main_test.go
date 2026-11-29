@@ -139,3 +139,52 @@ func TestParseBindRWExplicit(t *testing.T) {
 		t.Fatalf("rw bind: %+v", m)
 	}
 }
+
+func TestParseSandboxCLIArgsHostAgentFlags(t *testing.T) {
+	// Default: --mount-host-agents is true.
+	defOpts, err := parseSandboxCLIArgs([]string{"bash"})
+	if err != nil {
+		t.Fatalf("default parse: %v", err)
+	}
+	if defOpts.Driver != "auto" {
+		t.Fatalf("expected --driver to default to auto, got %q", defOpts.Driver)
+	}
+	if !defOpts.MountHostAgents {
+		t.Fatalf("expected --mount-host-agents to default to true")
+	}
+	defCfg, err := defOpts.OrchestratorConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defCfg.DisableAutoMountHostAgents {
+		t.Fatalf("expected DisableAutoMountHostAgents=false by default")
+	}
+
+	// Explicit opt-out + explicit --agent-bind.
+	opts, err := parseSandboxCLIArgs([]string{
+		"-mount-host-agents=false",
+		"-agent-bind", "claude=/opt/host/claude",
+		"-agent-bind", "codex=/opt/host/codex",
+		"claude", "--version",
+	})
+	if err != nil {
+		t.Fatalf("parseSandboxCLIArgs: %v", err)
+	}
+	if opts.MountHostAgents {
+		t.Fatalf("expected MountHostAgents=false")
+	}
+	if len(opts.HostAgentBinds) != 2 || opts.HostAgentBinds[0].Name != "claude" || opts.HostAgentBinds[0].HostPath != "/opt/host/claude" {
+		t.Fatalf("unexpected HostAgentBinds: %+v", opts.HostAgentBinds)
+	}
+	cfg, err := opts.OrchestratorConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.DisableAutoMountHostAgents || len(cfg.HostAgentBinds) != 2 {
+		t.Fatalf("unexpected OrchestratorConfig: disable=%v binds=%+v", cfg.DisableAutoMountHostAgents, cfg.HostAgentBinds)
+	}
+
+	if _, err := parseSandboxCLIArgs([]string{"-agent-bind", "missing-equals"}); err == nil {
+		t.Fatalf("expected invalid --agent-bind to fail")
+	}
+}
