@@ -164,7 +164,11 @@ func New(cfg Config) (*Agent, error) {
 		}
 	}
 	if cfg.SessionHomeBaseDir == "" {
-		cfg.SessionHomeBaseDir = filepath.Join(os.TempDir(), "fusebox-agent-sessions")
+		dirName := "fusebox-agent-sessions"
+		if uid := os.Getuid(); uid >= 0 {
+			dirName = fmt.Sprintf("fusebox-agent-sessions-%d", uid)
+		}
+		cfg.SessionHomeBaseDir = filepath.Join(os.TempDir(), dirName)
 	}
 
 	a := &Agent{

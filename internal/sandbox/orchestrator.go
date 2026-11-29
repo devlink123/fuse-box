@@ -149,7 +149,11 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		cfg.GuestWorkspace = "/workspace"
 	}
 	if cfg.StateRootDir == "" {
-		cfg.StateRootDir = filepath.Join(os.TempDir(), "fusebox-sessions")
+		dirName := "fusebox-sessions"
+		if uid := os.Getuid(); uid >= 0 {
+			dirName = fmt.Sprintf("fusebox-sessions-%d", uid)
+		}
+		cfg.StateRootDir = filepath.Join(os.TempDir(), dirName)
 	}
 
 	stateDir := filepath.Join(cfg.StateRootDir, cfg.SessionID)
