@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path"
@@ -52,31 +53,37 @@ type Config struct {
 	// When false, workspace commands are allowed unless blocked by DeniedFlags/RequireApproval.
 	// Optional HostRoot / WorkspacePrefix used to normalize literal host-root paths out of
 	// Path, Cwd, and RawCommand before policy evaluation, hooks, and audit logging.
-	HostRoot             string                   `yaml:"host_root,omitempty" json:"host_root,omitempty"`
-	WorkspacePrefix      string                   `yaml:"workspace_prefix,omitempty" json:"workspace_prefix,omitempty"`
-	CaseInsensitivePaths bool                     `yaml:"case_insensitive_paths,omitempty" json:"case_insensitive_paths,omitempty"`
-	StrictTemplates      bool                     `yaml:"strict_templates" json:"strict_templates"`
-	BlockInlineEval      *bool                    `yaml:"block_inline_eval,omitempty" json:"block_inline_eval,omitempty"`
-	RequireDeleteAppr    bool                     `yaml:"require_delete_approval" json:"require_delete_approval"`
-	AllowAllEnvVars      bool                     `yaml:"allow_all_env_vars,omitempty" json:"allow_all_env_vars,omitempty"`
-	PathRules            []PathRule               `yaml:"path_rules" json:"path_rules"`
-	HostPathRules        []PathRule               `yaml:"host_path_rules,omitempty" json:"host_path_rules,omitempty"`
-	AllowedTemplates     []CommandTemplate        `yaml:"allowed_templates" json:"allowed_templates"`
-	AllowedEnvVars       []string                 `yaml:"allowed_env_vars" json:"allowed_env_vars"`
-	AllowedPorts         []int                    `yaml:"allowed_ports" json:"allowed_ports"`
-	AllowAllLocalPorts   bool                     `yaml:"allow_all_local_ports" json:"allow_all_local_ports"`
-	ExecVenue            protocol.ExecVenueConfig `yaml:"exec_venue,omitempty" json:"exec_venue,omitempty"`
-	Hooks                PluginHooks              `yaml:"hooks" json:"hooks"`
+	HostRoot             string            `yaml:"host_root,omitempty" json:"host_root,omitempty"`
+	WorkspacePrefix      string            `yaml:"workspace_prefix,omitempty" json:"workspace_prefix,omitempty"`
+	CaseInsensitivePaths bool              `yaml:"case_insensitive_paths,omitempty" json:"case_insensitive_paths,omitempty"`
+	StrictTemplates      bool              `yaml:"strict_templates" json:"strict_templates"`
+	BlockInlineEval      *bool             `yaml:"block_inline_eval,omitempty" json:"block_inline_eval,omitempty"`
+	RequireDeleteAppr    bool              `yaml:"require_delete_approval" json:"require_delete_approval"`
+	AllowAllEnvVars      bool              `yaml:"allow_all_env_vars,omitempty" json:"allow_all_env_vars,omitempty"`
+	PathRules            []PathRule        `yaml:"path_rules" json:"path_rules"`
+	HostPathRules        []PathRule        `yaml:"host_path_rules,omitempty" json:"host_path_rules,omitempty"`
+	AllowedTemplates     []CommandTemplate `yaml:"allowed_templates" json:"allowed_templates"`
+	AllowedEnvVars       []string          `yaml:"allowed_env_vars" json:"allowed_env_vars"`
+	AllowedPorts         []int             `yaml:"allowed_ports" json:"allowed_ports"`
+	AllowAllLocalPorts   bool              `yaml:"allow_all_local_ports" json:"allow_all_local_ports"`
+	// AllowLANSources defaults to true when nil (LAN / RFC1918 / link-local /
+	// ULA / 100.64.0.0/10 overlay peers are accepted). Set false to require
+	// allowed_sources for every non-loopback client.
+	AllowLANSources *bool                    `yaml:"allow_lan_sources,omitempty" json:"allow_lan_sources,omitempty"`
+	AllowedSources  []string                 `yaml:"allowed_sources,omitempty" json:"allowed_sources,omitempty"`
+	ExecVenue       protocol.ExecVenueConfig `yaml:"exec_venue,omitempty" json:"exec_venue,omitempty"`
+	Hooks           PluginHooks              `yaml:"hooks" json:"hooks"`
 }
 
 // ApprovalFunc optionally prompts a human operator or approval channel for irreversible operations (e.g. Flash erase/program).
 type ApprovalFunc func(ctx context.Context, sessionID, kind, detail string) (bool, error)
 
 type Engine struct {
-	cfg        Config
-	allowedEnv map[string]struct{}
-	ports      map[int]struct{}
-	approver   ApprovalFunc
+	cfg          Config
+	allowedEnv   map[string]struct{}
+	ports        map[int]struct{}
+	extraSources []*net.IPNet
+	approver     ApprovalFunc
 }
 
 func DefaultConfig() Config {
@@ -120,6 +127,7 @@ func DefaultConfig() Config {
 			"NPM_CONFIG_PREFIX", "BUN_INSTALL", "CARGO_HOME", "GOPATH",
 		},
 		AllowAllLocalPorts: false,
+		AllowLANSources:    boolPtr(true),
 		Hooks: PluginHooks{
 			TimeoutMillis: 3000,
 		},
@@ -134,6 +142,9 @@ func LoadFile(filePath string) (Config, error) {
 	cfg := DefaultConfig()
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse policy yaml: %w", err)
+	}
+	if _, err := parseSourceList(cfg.AllowedSources); err != nil {
+		return Config{}, fmt.Errorf("policy allowed_sources: %w", err)
 	}
 	return cfg, nil
 }
@@ -153,11 +164,13 @@ func NewEngine(cfg Config, approver ApprovalFunc) *Engine {
 	if strings.TrimSpace(cfg.WorkspacePrefix) == "" {
 		cfg.WorkspacePrefix = "/workspace"
 	}
+	extraSources, _ := parseSourceList(cfg.AllowedSources)
 	return &Engine{
-		cfg:        cfg,
-		allowedEnv: envMap,
-		ports:      portMap,
-		approver:   approver,
+		cfg:          cfg,
+		allowedEnv:   envMap,
+		ports:        portMap,
+		extraSources: extraSources,
+		approver:     approver,
 	}
 }
 
@@ -417,14 +430,50 @@ func (e *Engine) FilterEnv(callerEnv map[string]string) map[string]string {
 }
 
 func (e *Engine) IsPortAllowed(host string, port int) bool {
+	// Callers without a peer address are treated as loopback (local agent use).
+	return e.IsPortAllowedFrom(host, port, net.IPv4(127, 0, 0, 1))
+}
+
+// IsSourceAllowed reports whether a tunnel client IP may connect. Loopback is
+// always allowed. Private/LAN/overlay ranges are allowed unless
+// allow_lan_sources is false. Additional CIDRs come from allowed_sources.
+// FUSEBOX_TOKEN is still required by fusebox-agent; this is a source filter.
+func (e *Engine) IsSourceAllowed(src net.IP) bool {
+	if src == nil {
+		return false
+	}
+	if src.IsLoopback() {
+		return true
+	}
+	if lanSourcesEnabled(e.cfg.AllowLANSources) && IsPrivateLAN(src) {
+		return true
+	}
+	for _, n := range e.extraSources {
+		if n.Contains(src) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPortAllowedFrom checks a net.open target. Destinations must be loopback.
+// A non-empty allowed_ports list is a whitelist for every peer. When the list
+// is empty, LAN/private and extra allowed_sources peers may forward any
+// localhost port; public-internet sources cannot.
+func (e *Engine) IsPortAllowedFrom(host string, port int, src net.IP) bool {
 	if port <= 0 || port > 65535 {
 		return false
 	}
-	isLoopback := host == "127.0.0.1" || host == "localhost" || host == "::1"
-	if !isLoopback {
+	if !isLoopbackHost(host) {
+		return false
+	}
+	if !e.IsSourceAllowed(src) {
 		return false
 	}
 	if e.cfg.AllowAllLocalPorts {
+		return true
+	}
+	if len(e.ports) == 0 {
 		return true
 	}
 	_, ok := e.ports[port]

@@ -27,7 +27,7 @@ func NewOCIDriver(preferred string) *OCIDriver {
 
 func (d *OCIDriver) Name() string { return "oci" }
 
-// DetectOCIRuntime locates kiri (and ~/.kiri/run/docker.sock), docker, or podman.
+// DetectOCIRuntime locates docker, kiri (and ~/.kiri/run/docker.sock), or podman.
 func DetectOCIRuntime(pref, explicitSocket string) (cliBin string, envExtra []string, err error) {
 	checkRuntime := func(name string) (string, []string, bool) {
 		switch name {
@@ -79,12 +79,12 @@ func DetectOCIRuntime(pref, explicitSocket string) (cliBin string, envExtra []st
 		return "", nil, fmt.Errorf("requested OCI runtime %q not found", pref)
 	}
 
-	for _, candidate := range []string{"kiri", "docker", "podman"} {
+	for _, candidate := range []string{"docker", "kiri", "podman"} {
 		if bin, env, ok := checkRuntime(candidate); ok {
 			return bin, env, nil
 		}
 	}
-	return "", nil, fmt.Errorf("no OCI container runtime found (checked kiri, ~/.kiri/run/docker.sock, docker, podman)")
+	return "", nil, fmt.Errorf("no OCI container runtime found (checked docker, kiri, ~/.kiri/run/docker.sock, podman)")
 }
 
 // WriteOCISeccompProfile writes a Docker/Kiri-compatible seccomp profile blocking AF_VSOCK, io_uring_*, mount, ptrace, and kexec.

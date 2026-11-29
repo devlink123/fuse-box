@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/devlink123/fuse-box/internal/pathmap"
+	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/transport"
 	"github.com/fsnotify/fsnotify"
@@ -177,6 +178,9 @@ func New(cfg Config) (*Agent, error) {
 		ListenAddr:   cfg.ListenAddr,
 		AuthToken:    cfg.AuthToken,
 		SimulatedRTT: cfg.SimulatedRTT,
+		AllowSource: func(r *http.Request) bool {
+			return a.cfg.Policy.IsSourceAllowed(policy.IPFromRemoteAddr(r.RemoteAddr))
+		},
 		OnPeer: func(peer *transport.Peer, _ *http.Request) {
 			transport.SetPeerHandlers(
 				peer,
