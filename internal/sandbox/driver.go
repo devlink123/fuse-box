@@ -53,6 +53,9 @@ type SessionSpec struct {
 	// ExtraPathDirs lists additional read-only guest bin directories (e.g. /opt/fusebox/agents/node/bin)
 	// appended to guest PATH right after /opt/fusebox/shims and /home/sandbox/.local/bin.
 	ExtraPathDirs []string
+	// OCINetBridges lists "127.0.0.1:PORT=/opt/fusebox/run/<sock>" specs bridged inside `--oci-network none`
+	// containers by `/opt/fusebox/shims/proxy-bash --net-bridge`.
+	OCINetBridges []string
 
 	// Firecracker specific options.
 	FirecrackerBin           string

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,6 +70,7 @@ type OrchestratorConfig struct {
 	HostAgentBinds             []HostAgentBind
 	HostHomeDir                string
 	InjectAgentGuide           bool
+	AIProxy                    AIProxyConfig
 	// ReverseAcceptor (fusebox-sandbox --listen) makes the session wait for fusebox-agent connect
 	// instead of dialing ServerURL.
 	ReverseAcceptor transport.ConnAcceptor
@@ -82,6 +85,7 @@ type ManagedSession struct {
 	KeepStateDir bool
 	SessionInfo  protocol.SessionInfo
 	AgentGuide   string
+	AIProxy      *AIAPIProxy
 	Ctrl         *fusefs.Controller
 	Mount        *fusefs.MountHandle
 	Instance     Instance
@@ -186,6 +190,8 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		if shortRunDir != "" {
 			_ = os.RemoveAll(shortRunDir)
 		}
+		// Never leave synced session home/credentials on disk after a failed startup.
+		_ = os.RemoveAll(homeDir)
 	}
 
 	if cfg.ProxyBashBin != "" {
@@ -356,6 +362,164 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		}
 	}
 
+	var (
+		aiProxy       *AIAPIProxy
+		aiGuestPort   int
+		ociNetBridges []string
+		ociForwarded  bool
+	)
+	cleanupAIProxy := func() {
+		if aiProxy != nil {
+			_ = aiProxy.Close()
+		}
+	}
+
+	if cfg.AIProxy.Enabled || strings.TrimSpace(cfg.AIProxy.UpstreamURL) != "" {
+		aiCfg := cfg.AIProxy
+		aiCfg.Enabled = true
+		if aiCfg.GuestPort <= 0 {
+			aiCfg.GuestPort = DefaultAIProxyGuestPort
+		}
+		aiGuestPort = aiCfg.GuestPort
+		if cfg.ClaudeGlobalSrc != "" {
+			extURL, extHdrs, eErr := ExtractAIProxyFromClaudeSettings(cfg.ClaudeGlobalSrc)
+			if eErr != nil {
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("read claude settings for ai-proxy: %w", eErr)
+			}
+			if strings.TrimSpace(aiCfg.UpstreamURL) == "" && extURL != "" {
+				aiCfg.UpstreamURL = extURL
+			}
+			if len(extHdrs) > 0 {
+				mergedHdrs := make(map[string]string, len(extHdrs)+len(aiCfg.InjectHeaders))
+				for k, v := range extHdrs {
+					mergedHdrs[http.CanonicalHeaderKey(strings.TrimSpace(k))] = v
+				}
+				for k, v := range aiCfg.InjectHeaders {
+					mergedHdrs[http.CanonicalHeaderKey(strings.TrimSpace(k))] = v
+				}
+				aiCfg.InjectHeaders = mergedHdrs
+			}
+		}
+		if strings.TrimSpace(aiCfg.UpstreamURL) == "" {
+			aiCfg.UpstreamURL = "https://api.anthropic.com"
+		}
+		var pErr error
+		aiProxy, pErr = NewAIAPIProxy(aiCfg)
+		if pErr != nil {
+			_ = mnt.Unmount()
+			_ = ctrl.Close()
+			cleanupEarly()
+			return nil, pErr
+		}
+		localProxyURL := fmt.Sprintf("http://127.0.0.1:%d", aiGuestPort)
+		if cfg.ClaudeGlobalSrc != "" {
+			if err := RewriteSyncedClaudeSettingsForProxy(homeDir, localProxyURL); err != nil {
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("rewrite synced claude settings for ai-proxy: %w", err)
+			}
+		}
+		if _, exists := extraEnv["ANTHROPIC_BASE_URL"]; !exists {
+			extraEnv["ANTHROPIC_BASE_URL"] = localProxyURL
+		}
+		if drv.Name() == "oci" {
+			if cfg.ProxyBashBin == "" {
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("--ai-proxy with OCI driver requires --proxy-bash binary")
+			}
+			sockMode := ociSocketPerm(cfg.OCIUser, cfg.OCIUserns)
+			if sockMode == 0o600 {
+				_ = os.Chmod(runDir, 0o700)
+			}
+			sockPath := filepath.Join(runDir, "ai-proxy.sock")
+			_ = os.Remove(sockPath)
+			uLn, lErr := net.Listen("unix", sockPath)
+			if lErr != nil {
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("listen ai-proxy unix socket: %w", lErr)
+			}
+			if cErr := os.Chmod(sockPath, sockMode); cErr != nil {
+				_ = uLn.Close()
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("chmod ai-proxy unix socket: %w", cErr)
+			}
+			if err := aiProxy.ServeListener(uLn); err != nil {
+				_ = uLn.Close()
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, err
+			}
+			ociNetBridges = append(ociNetBridges, fmt.Sprintf("127.0.0.1:%d=/opt/fusebox/run/ai-proxy.sock", aiGuestPort))
+		}
+	}
+
+	// For OCI containers (especially under --oci-network none), expose --forward rules over
+	// session-scoped Unix sockets in /opt/fusebox/run bridged onto container 127.0.0.1:<port>.
+	if drv.Name() == "oci" && len(cfg.ForwardPorts) > 0 {
+		if cfg.ProxyBashBin == "" {
+			if strings.TrimSpace(cfg.OCINetwork) == "" || strings.EqualFold(strings.TrimSpace(cfg.OCINetwork), "none") {
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("--forward with OCI --oci-network none requires --proxy-bash binary")
+			}
+		} else {
+			ociForwarded = true
+			sockMode := ociSocketPerm(cfg.OCIUser, cfg.OCIUserns)
+			if sockMode == 0o600 {
+				_ = os.Chmod(runDir, 0o700)
+			}
+			for idx, fwd := range cfg.ForwardPorts {
+				rHost := fwd.RemoteHost
+				if rHost == "" {
+					rHost = "127.0.0.1"
+				}
+				listen := fwd.LocalListen
+				if listen == "" {
+					listen = fmt.Sprintf("127.0.0.1:%d", fwd.RemotePort)
+				}
+				sockName := fmt.Sprintf("fwd-%d.sock", idx)
+				sockPath := filepath.Join(runDir, sockName)
+				_ = os.Remove(sockPath)
+				uLn, lErr := net.Listen("unix", sockPath)
+				if lErr != nil {
+					cleanupAIProxy()
+					_ = mnt.Unmount()
+					_ = ctrl.Close()
+					cleanupEarly()
+					return nil, fmt.Errorf("listen unix port forward %s: %w", listen, lErr)
+				}
+				if cErr := os.Chmod(sockPath, sockMode); cErr != nil {
+					_ = uLn.Close()
+					cleanupAIProxy()
+					_ = mnt.Unmount()
+					_ = ctrl.Close()
+					cleanupEarly()
+					return nil, fmt.Errorf("chmod unix port forward %s: %w", listen, cErr)
+				}
+				ctrl.PortForwarder().ServeListener(uLn, rHost, fwd.RemotePort)
+				ociNetBridges = append(ociNetBridges, fmt.Sprintf("%s=/opt/fusebox/run/%s", listen, sockName))
+			}
+		}
+	}
+
 	inst, err := drv.Start(ctx, SessionSpec{
 		SessionID:                cfg.SessionID,
 		SessionStateDir:          stateDir,
@@ -377,6 +541,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		OCIUser:                  cfg.OCIUser,
 		ExtraBinds:               mergedBinds,
 		ExtraPathDirs:            agentPathDirs,
+		OCINetBridges:            ociNetBridges,
 		FirecrackerBin:           cfg.FirecrackerBin,
 		JailerBin:                cfg.JailerBin,
 		AllowUnjailedFirecracker: cfg.AllowUnjailedFirecracker,
@@ -395,6 +560,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		HostTunnelToken:          hostTunnelToken,
 	})
 	if err != nil {
+		cleanupAIProxy()
 		_ = mnt.Unmount()
 		_ = ctrl.Close()
 		cleanupEarly()
@@ -402,33 +568,67 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 	}
 
 	netListenerProvider, hasSandboxNetns := inst.(SandboxNetListener)
-	for _, fwd := range cfg.ForwardPorts {
-		rHost := fwd.RemoteHost
-		if rHost == "" {
-			rHost = "127.0.0.1"
-		}
-		listen := fwd.LocalListen
-		if listen == "" {
-			listen = fmt.Sprintf("127.0.0.1:%d", fwd.RemotePort)
-		}
-		if hasSandboxNetns {
-			ln, lErr := netListenerProvider.ListenTCP(listen)
-			if lErr != nil {
-				_ = inst.Stop(ctx)
-				_ = mnt.Unmount()
-				_ = ctrl.Close()
-				cleanupEarly()
-				return nil, fmt.Errorf("bind sandbox netns port forward %s -> %s:%d: %w", listen, rHost, fwd.RemotePort, lErr)
-			}
-			ctrl.PortForwarder().ServeListener(ln, rHost, fwd.RemotePort)
-			continue
-		}
-		if _, bErr := ctrl.PortForwarder().Bind(listen, rHost, fwd.RemotePort); bErr != nil {
+	if aiProxy != nil && drv.Name() != "oci" {
+		if !hasSandboxNetns {
 			_ = inst.Stop(ctx)
+			cleanupAIProxy()
 			_ = mnt.Unmount()
 			_ = ctrl.Close()
 			cleanupEarly()
-			return nil, fmt.Errorf("bind port forward %s -> %s:%d: %w", listen, rHost, fwd.RemotePort, bErr)
+			return nil, fmt.Errorf("--ai-proxy is not supported by driver %q (refusing to bind key-injecting proxy on host network stack)", drv.Name())
+		}
+		aiListenAddr := fmt.Sprintf("127.0.0.1:%d", aiGuestPort)
+		aiLn, lErr := netListenerProvider.ListenTCP(aiListenAddr)
+		if lErr != nil {
+			_ = inst.Stop(ctx)
+			cleanupAIProxy()
+			_ = mnt.Unmount()
+			_ = ctrl.Close()
+			cleanupEarly()
+			return nil, fmt.Errorf("bind ai-proxy %s: %w", aiListenAddr, lErr)
+		}
+		if err := aiProxy.ServeListener(aiLn); err != nil {
+			_ = aiLn.Close()
+			_ = inst.Stop(ctx)
+			cleanupAIProxy()
+			_ = mnt.Unmount()
+			_ = ctrl.Close()
+			cleanupEarly()
+			return nil, err
+		}
+	}
+
+	if !ociForwarded {
+		for _, fwd := range cfg.ForwardPorts {
+			rHost := fwd.RemoteHost
+			if rHost == "" {
+				rHost = "127.0.0.1"
+			}
+			listen := fwd.LocalListen
+			if listen == "" {
+				listen = fmt.Sprintf("127.0.0.1:%d", fwd.RemotePort)
+			}
+			if hasSandboxNetns {
+				ln, lErr := netListenerProvider.ListenTCP(listen)
+				if lErr != nil {
+					_ = inst.Stop(ctx)
+					cleanupAIProxy()
+					_ = mnt.Unmount()
+					_ = ctrl.Close()
+					cleanupEarly()
+					return nil, fmt.Errorf("bind sandbox netns port forward %s -> %s:%d: %w", listen, rHost, fwd.RemotePort, lErr)
+				}
+				ctrl.PortForwarder().ServeListener(ln, rHost, fwd.RemotePort)
+				continue
+			}
+			if _, bErr := ctrl.PortForwarder().Bind(listen, rHost, fwd.RemotePort); bErr != nil {
+				_ = inst.Stop(ctx)
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("bind port forward %s -> %s:%d: %w", listen, rHost, fwd.RemotePort, bErr)
+			}
 		}
 	}
 
@@ -440,6 +640,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		KeepStateDir: cfg.KeepStateDir,
 		SessionInfo:  sessionInfo,
 		AgentGuide:   agentGuideText,
+		AIProxy:      aiProxy,
 		Ctrl:         ctrl,
 		Mount:        mnt,
 		Instance:     inst,
@@ -475,11 +676,29 @@ func FetchAgentGuide(ctx context.Context, cfg OrchestratorConfig) (string, error
 	return RenderAgentGuide(info), nil
 }
 
+func ociSocketPerm(ociUser, ociUserns string) os.FileMode {
+	if strings.TrimSpace(ociUserns) != "" && strings.TrimSpace(ociUserns) != "host" && strings.TrimSpace(ociUserns) != "keep-id" {
+		return 0o666
+	}
+	u := strings.TrimSpace(ociUser)
+	if u == "" {
+		return 0o600
+	}
+	expected := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	if u == expected || u == fmt.Sprintf("%d", os.Getuid()) {
+		return 0o600
+	}
+	return 0o666
+}
+
 func (m *ManagedSession) Close() error {
 	stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if m.Instance != nil {
 		_ = m.Instance.Stop(stopCtx)
+	}
+	if m.AIProxy != nil {
+		_ = m.AIProxy.Close()
 	}
 	var unmountErr error
 	if m.Mount != nil {

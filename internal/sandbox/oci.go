@@ -261,7 +261,12 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		args = append(args, "-e", k+"="+v)
 	}
 
-	args = append(args, image, "sleep", "infinity")
+	if len(spec.OCINetBridges) > 0 {
+		args = append(args, image, "/opt/fusebox/shims/proxy-bash", "--net-bridge")
+		args = append(args, spec.OCINetBridges...)
+	} else {
+		args = append(args, image, "sleep", "infinity")
+	}
 	return args
 }
 

@@ -226,3 +226,31 @@ func TestParseSandboxCLIArgsReverseListen(t *testing.T) {
 		t.Fatalf("unexpected plaintext banner:\n%s", bannerPlain)
 	}
 }
+
+func TestParseSandboxCLIArgsAIProxy(t *testing.T) {
+	t.Setenv("TEST_AI_KEY", "secret-val-99")
+	opts, err := parseSandboxCLIArgs([]string{
+		"-driver", "kiri",
+		"-oci-network", "none",
+		"-ai-proxy-upstream", "https://open.bigmodel.cn/api/anthropic",
+		"-ai-proxy-port", "19090",
+		"-ai-proxy-allow-host", "cdn.bigmodel.cn",
+		"-ai-proxy-header", "Authorization=env:TEST_AI_KEY",
+		"-ai-proxy-allow-private",
+		"-inject-agent-guide",
+		"claude",
+	})
+	if err != nil {
+		t.Fatalf("parseSandboxCLIArgs: %v", err)
+	}
+	cfg, err := opts.OrchestratorConfig()
+	if err != nil {
+		t.Fatalf("OrchestratorConfig: %v", err)
+	}
+	if !cfg.AIProxy.Enabled || cfg.AIProxy.UpstreamURL != "https://open.bigmodel.cn/api/anthropic" || cfg.AIProxy.GuestPort != 19090 {
+		t.Fatalf("unexpected AIProxy cfg: %+v", cfg.AIProxy)
+	}
+	if cfg.AIProxy.InjectHeaders["Authorization"] != "secret-val-99" || !cfg.AIProxy.AllowPrivateUpstream || !cfg.InjectAgentGuide {
+		t.Fatalf("unexpected AIProxy headers/flags: %+v inject=%v", cfg.AIProxy, cfg.InjectAgentGuide)
+	}
+}
