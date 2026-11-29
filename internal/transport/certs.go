@@ -49,9 +49,26 @@ func LoadOrCreateListenCert(dir string) (tls.Certificate, string, error) {
 		return tls.Certificate{}, "", err
 	}
 	if err := writeFileExclusive(keyPath, keyPEM, 0o600); err != nil {
-		return tls.Certificate{}, "", fmt.Errorf("write %s: %w", keyPath, err)
+		if errors.Is(err, os.ErrExist) {
+			// Either a concurrent startup just created both files, or a previous crash left an
+			// orphaned key without a cert. Prefer reloading if the pair is valid; otherwise replace.
+			if cert, fp, lErr := LoadListenCert(certPath, keyPath); lErr == nil {
+				return cert, fp, nil
+			}
+			_ = os.Remove(keyPath)
+			if err = writeFileExclusive(keyPath, keyPEM, 0o600); err != nil {
+				return tls.Certificate{}, "", fmt.Errorf("write %s: %w", keyPath, err)
+			}
+		} else {
+			return tls.Certificate{}, "", fmt.Errorf("write %s: %w", keyPath, err)
+		}
 	}
 	if err := writeFileExclusive(certPath, certPEM, 0o644); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			if cert, fp, lErr := LoadListenCert(certPath, keyPath); lErr == nil {
+				return cert, fp, nil
+			}
+		}
 		_ = os.Remove(keyPath)
 		return tls.Certificate{}, "", fmt.Errorf("write %s: %w", certPath, err)
 	}

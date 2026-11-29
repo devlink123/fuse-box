@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -170,8 +171,26 @@ func TestLoadOrCreateListenCertPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload cert: %v", err)
 	}
-	if fp1 != fp2 || len(cert2.Certificate) == 0 {
+	if cert1.Certificate == nil || fp1 != fp2 || len(cert2.Certificate) == 0 {
 		t.Fatalf("expected persistent fingerprint %s == %s", fp1, fp2)
+	}
+
+	// Recover cleanly from an orphaned listen-key.pem without listen-cert.pem.
+	orphanDir := filepath.Join(t.TempDir(), "orphan")
+	if err := os.MkdirAll(orphanDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(orphanDir, listenKeyFile), []byte("stale-key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, fp3, err := LoadOrCreateListenCert(orphanDir); err != nil || !strings.HasPrefix(fp3, "sha256:") {
+		t.Fatalf("expected recovery from orphaned key file, got fp=%q err=%v", fp3, err)
+	}
+
+	// RedactURL strips both userinfo password and query/fragment.
+	redacted := RedactURL("wss://alice:s3cr3t@vps.example.com:8765/v1/reverse?token=rawtok#frag")
+	if strings.Contains(redacted, "s3cr3t") || strings.Contains(redacted, "rawtok") || strings.Contains(redacted, "frag") {
+		t.Fatalf("RedactURL leaked secret: %q", redacted)
 	}
 }
 
@@ -348,7 +367,7 @@ func TestReverseConnectTakeoverReconnectAndPostExpiryRecovery(t *testing.T) {
 			ch <- RunReverseDialer(ctx, ReverseDialerConfig{
 				URL:       url,
 				AuthToken: "tok",
-				Backoffs:  []time.Duration{0, 25 * time.Millisecond},
+				Backoffs:  []time.Duration{0, 5 * time.Second},
 				Attach: func(peer *Peer) {
 					SetPeerHandlers(peer, func(_ context.Context, _ *protocol.Envelope) (any, error) {
 						return protocol.PingResponse{HostTimeNs: tag}, nil

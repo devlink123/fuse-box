@@ -162,16 +162,12 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 
 func (c *Client) onPeerClosed(closedPeer *Peer, closeErr error) {
 	c.mu.Lock()
-	if c.closed || c.peer != closedPeer {
+	if c.closed || c.peer != closedPeer || c.reconnInPrg {
 		c.mu.Unlock()
 		return
 	}
 	if c.cfg.Acceptor != nil {
 		c.onPassivePeerClosedLocked(closeErr)
-		c.mu.Unlock()
-		return
-	}
-	if c.reconnInPrg {
 		c.mu.Unlock()
 		return
 	}

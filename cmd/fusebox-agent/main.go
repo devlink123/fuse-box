@@ -28,11 +28,15 @@ func main() {
 		args = args[1:]
 	}
 
-	fs := flag.NewFlagSet("fusebox-agent", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:8765", "Address to listen on (bind tunnel/Tailscale IP only)")
+	fs := flag.NewFlagSet("fusebox-agent "+mode, flag.ExitOnError)
+	var listen string
+	var allowInsecureNoToken bool
+	if mode == "serve" {
+		fs.StringVar(&listen, "listen", "127.0.0.1:8765", "Address to listen on (bind tunnel/Tailscale IP only)")
+		fs.BoolVar(&allowInsecureNoToken, "allow-insecure-no-token", false, "Allow running without --token / FUSEBOX_TOKEN (unsafe; local debugging only)")
+	}
 	root := fs.String("root", ".", "Host project root directory mapped to /workspace")
 	token := fs.String("token", os.Getenv("FUSEBOX_TOKEN"), "Shared tunnel Bearer authentication token")
-	allowInsecureNoToken := fs.Bool("allow-insecure-no-token", false, "Allow running without --token / FUSEBOX_TOKEN (unsafe; local debugging only)")
 	policyFile := fs.String("policy", "", "Optional YAML policy configuration file")
 	strictPolicy := fs.Bool("strict-policy", false, "Require every pushed-down command to match allowed_templates and block inline eval")
 	allowAllLocalPorts := fs.Bool("allow-all-local-ports", false, "Allow forwarding to any localhost TCP port instead of policy allowed_ports")
@@ -45,7 +49,9 @@ func main() {
 	simRTT := fs.Duration("simulated-rtt", 0, "Artificial round-trip latency for relay testing (e.g. 100ms)")
 	auditReads := fs.Bool("audit-reads", true, "Record FS read/stat/list operations in the audit log")
 	var cf connectFlags
-	cf.register(fs)
+	if mode == "connect" {
+		cf.register(fs)
+	}
 	var af approvalFlags
 	fs.StringVar(&af.Mode, "approval-mode", "auto",
 		"Approval channel for RequireApproval operations (hardware flash, delete): deny|tty|webhook|desktop|command|auto. "+
@@ -63,7 +69,7 @@ func main() {
 			log.Fatalf("connect: %v", err)
 		}
 	}
-	if strings.TrimSpace(*token) == "" && !*allowInsecureNoToken {
+	if strings.TrimSpace(*token) == "" && !allowInsecureNoToken {
 		log.Fatalf("refusing to start without --token / FUSEBOX_TOKEN (pass --allow-insecure-no-token only for local debugging)")
 	}
 
@@ -127,9 +133,9 @@ func main() {
 	}
 
 	ag, err := agent.New(agent.Config{
-		ListenAddr:            *listen,
+		ListenAddr:            listen,
 		AuthToken:             *token,
-		AllowInsecureNoToken:  *allowInsecureNoToken,
+		AllowInsecureNoToken:  allowInsecureNoToken,
 		Mapper:                mapper,
 		Policy:                polEngine,
 		Auditor:               auditor,

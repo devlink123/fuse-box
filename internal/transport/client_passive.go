@@ -138,6 +138,7 @@ func (c *Client) acceptLoop(ctx context.Context, first chan struct{}) error {
 
 // onPassivePeerClosedLocked runs with c.mu held when the active passive peer drops.
 func (c *Client) onPassivePeerClosedLocked(closeErr error) {
+	c.peer = nil
 	c.state = StateReconnecting
 	c.reconnInPrg = true
 	c.graceGen++

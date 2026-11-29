@@ -184,8 +184,12 @@ func PlanDial(ctx context.Context, rawURL string, sec DialSecurity) (*DialPlan, 
 
 	if scheme == "wss" {
 		scope := ScopePublic
-		if ips, lErr := sec.lookup(ctx, host); lErr == nil && len(ips) > 0 {
-			scope = ClassifyAddrs(ips)
+		if ip, pErr := netip.ParseAddr(strings.Trim(host, "[]")); pErr == nil {
+			scope = ClassifyAddr(ip)
+		} else if sec.LookupIP != nil {
+			if ips, lErr := sec.LookupIP(ctx, host); lErr == nil && len(ips) > 0 {
+				scope = ClassifyAddrs(ips)
+			}
 		}
 		tcfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, RootCAs: sec.RootCAs}
 		if fp != "" {
@@ -242,6 +246,20 @@ func PlanDial(ctx context.Context, rawURL string, sec DialSecurity) (*DialPlan, 
 		return nil, lastErr
 	}
 	return plan, nil
+}
+
+// RedactURL strips userinfo passwords, query parameters, and fragments before logging a URL.
+func RedactURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		if i := strings.IndexAny(raw, "?#"); i >= 0 {
+			return raw[:i]
+		}
+		return raw
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.Redacted()
 }
 
 // isFatalTLSError reports TLS trust failures that retrying cannot fix.

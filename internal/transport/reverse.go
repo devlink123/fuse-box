@@ -2,7 +2,6 @@ package transport
 
 import (
 	"context"
-	"crypto/subtle"
 	"crypto/tls"
 	"errors"
 	"fmt"
@@ -43,9 +42,13 @@ type ReverseListener struct {
 	upgrader websocket.Upgrader
 	httpSrv  *http.Server
 	ln       net.Listener
-	conns    chan *websocket.Conn
-	done     chan struct{}
-	once     sync.Once
+
+	mu      sync.Mutex
+	closed  bool
+	pending *websocket.Conn
+	notify  chan struct{}
+	done    chan struct{}
+	once    sync.Once
 }
 
 func NewReverseListener(cfg ReverseListenerConfig) (*ReverseListener, error) {
@@ -56,9 +59,9 @@ func NewReverseListener(cfg ReverseListenerConfig) (*ReverseListener, error) {
 		cfg.MaxMessageBytes = defaultMaxMessageBytes
 	}
 	l := &ReverseListener{
-		cfg:   cfg,
-		conns: make(chan *websocket.Conn, 1),
-		done:  make(chan struct{}),
+		cfg:    cfg,
+		notify: make(chan struct{}, 1),
+		done:   make(chan struct{}),
 		upgrader: websocket.Upgrader{
 			Subprotocols: []string{protocol.Subprotocol},
 			CheckOrigin:  func(*http.Request) bool { return true },
@@ -66,10 +69,6 @@ func NewReverseListener(cfg ReverseListenerConfig) (*ReverseListener, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc(protocol.ReversePath, l.handle)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
-	})
 	l.httpSrv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	return l, nil
 }
@@ -111,22 +110,16 @@ func (l *ReverseListener) Addr() string {
 }
 
 func (l *ReverseListener) checkAuth(r *http.Request) bool {
-	token := strings.TrimSpace(r.Header.Get("X-Fusebox-Token"))
-	if token == "" {
-		auth := strings.TrimSpace(r.Header.Get("Authorization"))
-		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-			token = strings.TrimSpace(auth[7:])
-		}
-	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(l.cfg.AuthToken)) == 1
+	return checkBearerAuth(r, l.cfg.AuthToken)
 }
 
 func (l *ReverseListener) handle(w http.ResponseWriter, r *http.Request) {
-	select {
-	case <-l.done:
+	l.mu.Lock()
+	closed := l.closed
+	l.mu.Unlock()
+	if closed {
 		http.Error(w, "listener closed", http.StatusServiceUnavailable)
 		return
-	default:
 	}
 	if !l.checkAuth(r) {
 		l.logf("rejected unauthenticated reverse connection from %s", r.RemoteAddr)
@@ -139,50 +132,65 @@ func (l *ReverseListener) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadLimit(l.cfg.MaxMessageBytes)
 	l.logf("fusebox-agent connected from %s", r.RemoteAddr)
-	for {
-		select {
-		case <-l.done:
-			_ = conn.Close()
-			return
-		case l.conns <- conn:
-			return
-		default:
-		}
-		// Queue full: drop the stale queued connection in favor of the newer one.
-		select {
-		case old := <-l.conns:
-			_ = old.Close()
-		default:
-		}
+
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	old := l.pending
+	l.pending = conn
+	select {
+	case l.notify <- struct{}{}:
+	default:
+	}
+	l.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
 	}
 }
 
 // Accept returns the next authenticated connection.
 func (l *ReverseListener) Accept(ctx context.Context) (*websocket.Conn, error) {
-	select {
-	case c := <-l.conns:
-		return c, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-l.done:
-		return nil, ErrListenerClosed
+	for {
+		l.mu.Lock()
+		if l.closed {
+			l.mu.Unlock()
+			return nil, ErrListenerClosed
+		}
+		if l.pending != nil {
+			c := l.pending
+			l.pending = nil
+			l.mu.Unlock()
+			return c, nil
+		}
+		l.mu.Unlock()
+
+		select {
+		case <-l.notify:
+		case <-l.done:
+			return nil, ErrListenerClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 
 func (l *ReverseListener) Close() error {
 	var err error
 	l.once.Do(func() {
+		l.mu.Lock()
+		l.closed = true
+		old := l.pending
+		l.pending = nil
 		close(l.done)
-		err = l.httpSrv.Close()
-		for {
-			select {
-			case c := <-l.conns:
-				_ = c.Close()
-				continue
-			default:
-			}
-			break
+		l.mu.Unlock()
+		if old != nil {
+			_ = old.Close()
 		}
+		err = l.httpSrv.Close()
 	})
 	return err
 }
@@ -226,11 +234,13 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 		}
 	}
 
-	attempt := 0
+	firstAttempt := true
+	retries := 0
 	warned := ""
 	for {
-		if attempt > 0 {
-			wait := cfg.Backoffs[min(attempt, len(cfg.Backoffs)-1)]
+		if !firstAttempt {
+			wait := cfg.Backoffs[min(retries, len(cfg.Backoffs)-1)]
+			retries++
 			if wait > 0 {
 				t := time.NewTimer(wait)
 				select {
@@ -241,10 +251,10 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 				}
 			}
 		}
+		firstAttempt = false
 		if ctx.Err() != nil {
 			return nil
 		}
-		attempt++
 
 		planCtx, cancel := context.WithTimeout(ctx, cfg.DialTimeout)
 		plan, err := PlanDial(planCtx, cfg.URL, cfg.Security)
@@ -282,6 +292,9 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 		dialCtx, dcancel := context.WithTimeout(ctx, cfg.DialTimeout)
 		conn, resp, err := dialer.DialContext(dialCtx, plan.URL.String(), hdr)
 		dcancel()
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
@@ -295,7 +308,7 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 				}
 				return fmt.Errorf("refusing to connect: server certificate not trusted: %w (pass --server-fingerprint printed by fusebox-sandbox --listen)", err)
 			}
-			logf("reverse connect %s failed: %v (retrying)", plan.URL.Redacted(), err)
+			logf("reverse connect %s failed: %v (retrying)", RedactURL(plan.URL.String()), err)
 			continue
 		}
 		conn.SetReadLimit(cfg.MaxMessageBytes)
@@ -307,8 +320,8 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 		})
 		cfg.Attach(peer)
 		peer.Start()
-		attempt = 0
-		logf("connected to sandbox %s (%s)", plan.URL.Redacted(), plan.Scope)
+		retries = 0
+		logf("connected to sandbox %s (%s)", RedactURL(plan.URL.String()), plan.Scope)
 		if cfg.OnConnected != nil {
 			cfg.OnConnected(peer)
 		}
@@ -319,7 +332,6 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 			return nil
 		case <-peer.Done():
 			logf("sandbox connection lost: %v (reconnecting)", peer.CloseError())
-			attempt = 1
 		}
 	}
 }

@@ -55,7 +55,7 @@ func (c *connectFlags) validate(token string) error {
 func runConnect(ag *agent.Agent, cf connectFlags, mapper *pathmap.Mapper) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	log.Printf("fusebox-agent connect: dialing %s (root=%s, windows_semantics=%v)", redactURL(cf.Server), mapper.HostRoot(), mapper.WindowsSemantics())
+	log.Printf("fusebox-agent connect: dialing %s (root=%s, windows_semantics=%v)", transport.RedactURL(cf.Server), mapper.HostRoot(), mapper.WindowsSemantics())
 	err := ag.Connect(ctx, transport.ReverseDialerConfig{
 		URL: cf.Server,
 		Security: transport.DialSecurity{
@@ -74,11 +74,4 @@ func runConnect(ag *agent.Agent, cf connectFlags, mapper *pathmap.Mapper) error 
 		return fmt.Errorf("fusebox-agent connect: %w", err)
 	}
 	return nil
-}
-
-func redactURL(raw string) string {
-	if i := strings.Index(raw, "?"); i >= 0 {
-		return raw[:i]
-	}
-	return raw
 }
