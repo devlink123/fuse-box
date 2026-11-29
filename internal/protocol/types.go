@@ -70,6 +70,8 @@ const (
 	MethodFSRmdir      = "fs.rmdir"
 	MethodFSRename     = "fs.rename"
 	MethodFSReadLink   = "fs.read_link"
+	MethodFSSymlink    = "fs.symlink"
+	MethodFSSetMode    = "fs.set_mode"
 	MethodFSWatchEvent = "fs.watch_event"
 
 	MethodExecStart  = "exec.start"
@@ -90,11 +92,11 @@ const (
 
 // AuditReportNotification is emitted by guest virtualized system/fs telemetry (proxy-bash, fusefs).
 type AuditReportNotification struct {
-	Category   string `json:"category"`              // "sys" or "fs"
-	Operation  string `json:"operation"`             // e.g. "sys.virtual_cmd", "sys.vproc_read"
-	Path       string `json:"path,omitempty"`        // e.g. "/proc/cpuinfo" or guest cwd
-	Command    string `json:"command,omitempty"`     // e.g. "uname -a", "free -h", "ps aux"
-	Detail     string `json:"detail,omitempty"`      // e.g. "exit=0"
+	Category   string `json:"category"`          // "sys" or "fs"
+	Operation  string `json:"operation"`         // e.g. "sys.virtual_cmd", "sys.vproc_read"
+	Path       string `json:"path,omitempty"`    // e.g. "/proc/cpuinfo" or guest cwd
+	Command    string `json:"command,omitempty"` // e.g. "uname -a", "free -h", "ps aux"
+	Detail     string `json:"detail,omitempty"`  // e.g. "exit=0"
 	Bytes      int64  `json:"bytes,omitempty"`
 	DurationMs int64  `json:"duration_ms,omitempty"`
 	Errno      string `json:"errno,omitempty"`
@@ -370,6 +372,16 @@ type RenameRequest struct {
 
 type ReadLinkResponse struct {
 	Target string `json:"target"`
+}
+
+type SymlinkRequest struct {
+	Path   string `json:"path"`
+	Target string `json:"target"`
+}
+
+type SetModeRequest struct {
+	Path string `json:"path"`
+	Mode uint32 `json:"mode"`
 }
 
 type WatchEvent struct {

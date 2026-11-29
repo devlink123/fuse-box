@@ -396,7 +396,10 @@ func (m *Mapper) SynthesizeMode(name string, info os.FileInfo) (mode uint32, rea
 	}
 	ext := strings.ToLower(filepath.Ext(name))
 	_, isExecExt := m.execExts[ext]
-	if !m.windowsSemantics && runtime.GOOS != "windows" && (fm.Perm()&0111 != 0) {
+	// Honor real execute bits on POSIX hosts even when Windows path rules
+	// (reserved names, case folding) are enabled. Otherwise chmod +x on a
+	// Linux-hosted workspace is invisible through FUSE getattr (e.g. .venv/bin/pip).
+	if runtime.GOOS != "windows" && (fm.Perm()&0111 != 0) {
 		isExecExt = true
 	}
 	if isExecExt {

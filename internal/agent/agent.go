@@ -444,6 +444,10 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		return a.handleFSRename(ctx, sess, env)
 	case protocol.MethodFSReadLink:
 		return a.handleFSReadLink(ctx, sess, env)
+	case protocol.MethodFSSymlink:
+		return a.handleFSSymlink(ctx, sess, env)
+	case protocol.MethodFSSetMode:
+		return a.handleFSSetMode(ctx, sess, env)
 
 	// Push-down Execution RPCs.
 	case protocol.MethodExecStart:
@@ -467,4 +471,3 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		return nil, protocol.NewErrnoError(protocol.ErrnoNOTSUP, fmt.Sprintf("unsupported method %q", env.Method))
 	}
 }
-
