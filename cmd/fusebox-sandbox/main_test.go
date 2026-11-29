@@ -81,3 +81,61 @@ func TestParseSandboxCLIArgsInvalidForward(t *testing.T) {
 		t.Fatalf("expected forward parse error, got %v", err)
 	}
 }
+
+func TestParseSandboxCLIArgsBindAndOCIUser(t *testing.T) {
+	opts, err := parseSandboxCLIArgs([]string{
+		"-driver", "kiri",
+		"-oci-user", "1000:1000",
+		"-bind", "/opt/host-claude:/home/sandbox/.local/bin/claude:ro",
+		"-bind", "/tmp/tools:/opt/tools",
+		"-bind", `C:\Tools\claude.exe:/usr/local/bin/claude:ro`,
+		"id",
+	})
+	if err != nil {
+		t.Fatalf("parseSandboxCLIArgs: %v", err)
+	}
+	if opts.OCIUser != "1000:1000" {
+		t.Fatalf("OCIUser: %q", opts.OCIUser)
+	}
+	if len(opts.ExtraBinds) != 3 {
+		t.Fatalf("ExtraBinds: %+v", opts.ExtraBinds)
+	}
+	if opts.ExtraBinds[0].Host != "/opt/host-claude" || opts.ExtraBinds[0].Guest != "/home/sandbox/.local/bin/claude" || !opts.ExtraBinds[0].ReadOnly {
+		t.Fatalf("bind 0: %+v", opts.ExtraBinds[0])
+	}
+	if opts.ExtraBinds[1].Host != "/tmp/tools" || opts.ExtraBinds[1].Guest != "/opt/tools" || opts.ExtraBinds[1].ReadOnly {
+		t.Fatalf("bind 1 should default to rw: %+v", opts.ExtraBinds[1])
+	}
+	if opts.ExtraBinds[2].Host != `C:\Tools\claude.exe` || opts.ExtraBinds[2].Guest != "/usr/local/bin/claude" || !opts.ExtraBinds[2].ReadOnly {
+		t.Fatalf("windows drive bind: %+v", opts.ExtraBinds[2])
+	}
+	cfg, err := opts.OrchestratorConfig()
+	if err != nil {
+		t.Fatalf("OrchestratorConfig: %v", err)
+	}
+	if cfg.OCIUser != "1000:1000" {
+		t.Fatalf("cfg.OCIUser: %q", cfg.OCIUser)
+	}
+	if len(cfg.ExtraBinds) != 3 || cfg.ExtraBinds[0].Guest != "/home/sandbox/.local/bin/claude" {
+		t.Fatalf("cfg.ExtraBinds: %+v", cfg.ExtraBinds)
+	}
+}
+
+func TestParseSandboxCLIArgsInvalidBind(t *testing.T) {
+	for _, raw := range []string{"", "onlyhost", "host:relative", "/host:/guest:xx"} {
+		_, err := parseSandboxCLIArgs([]string{"-bind", raw})
+		if err == nil {
+			t.Fatalf("expected parse error for bind %q", raw)
+		}
+	}
+}
+
+func TestParseBindRWExplicit(t *testing.T) {
+	m, err := parseBind("/data:/mnt/data:rw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.ReadOnly || m.Host != "/data" || m.Guest != "/mnt/data" {
+		t.Fatalf("rw bind: %+v", m)
+	}
+}
