@@ -388,7 +388,7 @@ func recvUnixMsgWithFDs(conn *net.UnixConn, maxFDs int) ([]byte, []int, error) {
 func remountReadonly(dst string) error {
 	flags := uintptr(syscall.MS_BIND | syscall.MS_REMOUNT | syscall.MS_RDONLY | syscall.MS_REC)
 	if err := syscall.Mount("", dst, "", flags, ""); err != nil {
-		return fmt.Errorf("remount %s read-only: %w", dst, err)
+		return annotateRemountErr(dst, err)
 	}
 	return nil
 }
@@ -626,6 +626,9 @@ func NewNamespaceDriver() *NamespaceDriver { return &NamespaceDriver{} }
 func (d *NamespaceDriver) Name() string { return "namespace" }
 
 func (d *NamespaceDriver) Start(ctx context.Context, spec SessionSpec) (Instance, error) {
+	if err := CheckRootlessNamespacePreflight(); err != nil {
+		return nil, err
+	}
 	if spec.GuestWorkspace == "" {
 		spec.GuestWorkspace = "/workspace"
 	}
@@ -763,6 +766,8 @@ func (d *NamespaceDriver) Start(ctx context.Context, spec SessionSpec) (Instance
 		}
 	}
 
+	cgroupDir, _, _ := applyDelegatedCgroupV2Limits(spec.SessionID, daemonCmd.Process.Pid, spec.Limits)
+
 	return &namespaceInstance{
 		spec:           spec,
 		rootfsDir:      rootfsDir,
@@ -771,6 +776,7 @@ func (d *NamespaceDriver) Start(ctx context.Context, spec SessionSpec) (Instance
 		inSandboxShims: inSandboxShims,
 		daemonSock:     daemonSock,
 		shortDaemonDir: shortDaemonDir,
+		cgroupDir:      cgroupDir,
 		lifelineW:      lifelineW,
 		daemonCmd:      daemonCmd,
 	}, nil
@@ -784,6 +790,7 @@ type namespaceInstance struct {
 	inSandboxShims string
 	daemonSock     string
 	shortDaemonDir string
+	cgroupDir      string
 	lifelineW      *os.File
 	daemonCmd      *exec.Cmd
 	stopOnce       sync.Once
@@ -1053,6 +1060,9 @@ func (i *namespaceInstance) Stop(ctx context.Context) error {
 		_ = os.Remove(i.daemonSock)
 		if i.shortDaemonDir != "" {
 			_ = os.RemoveAll(i.shortDaemonDir)
+		}
+		if i.cgroupDir != "" {
+			_ = os.Remove(i.cgroupDir)
 		}
 	})
 	return nil

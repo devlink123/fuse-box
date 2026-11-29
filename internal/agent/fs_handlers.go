@@ -446,9 +446,10 @@ func (a *Agent) handleFSReadAll(ctx context.Context, sess *sessionState, env *pr
 		a.auditFSRead(sess, "fs.read_all", norm, "", 0, err, start)
 		return nil, err
 	}
+	effectiveGuard := protocol.LargeFileLimitForPath(a.cfg.LargeFileGuardBytes, a.cfg.LargeFileGuardExtBytes, norm)
 	limit := int64(req.MaxBytes)
-	if limit <= 0 || limit > a.cfg.LargeFileGuardBytes {
-		limit = a.cfg.LargeFileGuardBytes
+	if limit <= 0 || limit > effectiveGuard {
+		limit = effectiveGuard
 	}
 	if info.Size() > limit {
 		err = protocol.NewErrnoError(

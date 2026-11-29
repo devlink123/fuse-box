@@ -11,6 +11,7 @@ import (
 
 	"github.com/devlink123/fuse-box/internal/bashproxy"
 	"github.com/devlink123/fuse-box/internal/fusefs"
+	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/transport"
 	"github.com/google/uuid"
 )
@@ -66,6 +67,7 @@ type OrchestratorConfig struct {
 	DisableAutoMountHostAgents bool
 	HostAgentBinds             []HostAgentBind
 	HostHomeDir                string
+	InjectAgentGuide           bool
 	// ReverseAcceptor (fusebox-sandbox --listen) makes the session wait for fusebox-agent connect
 	// instead of dialing ServerURL.
 	ReverseAcceptor transport.ConnAcceptor
@@ -78,6 +80,8 @@ type ManagedSession struct {
 	MountDir     string
 	ShortRunDir  string
 	KeepStateDir bool
+	SessionInfo  protocol.SessionInfo
+	AgentGuide   string
 	Ctrl         *fusefs.Controller
 	Mount        *fusefs.MountHandle
 	Instance     Instance
@@ -259,6 +263,32 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		return nil, fmt.Errorf("connect tunnel: %w", err)
 	}
 
+	sessionInfo := BuildSessionInfo(cfg, resolvedDriver, ctrl.Capabilities())
+	if _, err := WriteSessionInfo(runDir, sessionInfo); err != nil {
+		_ = ctrl.Close()
+		cleanupEarly()
+		return nil, fmt.Errorf("stage session-info.json: %w", err)
+	}
+	agentGuideText := RenderAgentGuide(sessionInfo)
+	guideHostPath, err := WriteAgentGuide(stateDir, sessionInfo)
+	if err != nil {
+		_ = ctrl.Close()
+		cleanupEarly()
+		return nil, fmt.Errorf("stage AGENT_GUIDE.md: %w", err)
+	}
+	mergedBinds = append(mergedBinds, BindMount{
+		Host:     guideHostPath,
+		Guest:    DefaultGuestAgentGuidePath,
+		ReadOnly: true,
+	})
+	if cfg.InjectAgentGuide {
+		if err := InjectAgentGuidePointer(homeDir, sessionInfo); err != nil {
+			_ = ctrl.Close()
+			cleanupEarly()
+			return nil, fmt.Errorf("inject agent guide pointer: %w", err)
+		}
+	}
+
 	// Kiri/Docker/Podman bind-mount this FUSE directory into a container
 	// that typically runs as a different daemon/container UID. Without allow_other,
 	// Kiri/Docker fail or get EACCES. Requires user_allow_other in /etc/fuse.conf.
@@ -406,6 +436,8 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		MountDir:     mountDir,
 		ShortRunDir:  shortRunDir,
 		KeepStateDir: cfg.KeepStateDir,
+		SessionInfo:  sessionInfo,
+		AgentGuide:   agentGuideText,
 		Ctrl:         ctrl,
 		Mount:        mnt,
 		Instance:     inst,

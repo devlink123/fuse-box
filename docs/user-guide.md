@@ -272,6 +272,8 @@ Plaintext `ws://` is allowed silently for loopback, allowed with a warning when 
 | `--host-local-prefix` | repeatable | Host-local filesystem prefix routed to `fusebox-agent` even when referencing host paths. |
 | `--host-local-tool` | repeatable | Host-local executable name forced to execute via `fusebox-agent`. |
 | `--keep-state-dir` | `false` | Retain the session state directory after exit for debugging (default removes it once FUSE unmounts cleanly). |
+| `--inject-agent-guide` | `false` | Append a compact pointer to read-only `/opt/fusebox/AGENT_GUIDE.md` into session-private `/home/sandbox/.claude/CLAUDE.md`. |
+| `--print-agent-prompt` | `false` | Connect to `fusebox-agent`, print the generated capability-aware `AGENT_GUIDE.md` to stdout, and exit. |
 | `--fc-bin` | `$PATH` `firecracker` | Path to `firecracker` VMM binary. |
 | `--fc-jailer` | `$PATH` `jailer` | Path to `jailer` binary. |
 | `--fc-allow-unjailed` | `false` | Permit unjailed Firecracker launch when `jailer` is unavailable. |

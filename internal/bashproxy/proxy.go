@@ -277,6 +277,9 @@ func (r *Runner) resolveVenueConfig(env []string) VenueConfig {
 }
 
 func (r *Runner) runShimTool(tool string, args []string, cwd string, env []string, inv *invocation, stdout, stderr io.Writer) int {
+	if tool == "fusebox-logs" {
+		return r.runFuseboxLogs(args, stdout, stderr)
+	}
 	if isSystemVirtTool(tool) {
 		snap, err := r.fetchSnapshot()
 		if err == nil {
@@ -348,11 +351,24 @@ func (r *Runner) executeWithDirectives(commandStr string, directives []string, o
 		return 0
 	}
 
+	// Cross-OS virtualenv ergonomics: translate `source .venv/bin/activate && <cmd>` into
+	// VIRTUAL_ENV=/workspace/.venv + <cmd> so direct argv execution works on Windows hosts
+	// without requiring Git Bash.
+	if venvPath, restCmd, ok := TranslateVenvActivation(trimmed, cwd, r.WorkspaceMount); ok {
+		env = withEnvOverride(env, "VIRTUAL_ENV", venvPath)
+		commandStr = restCmd
+		trimmed = restCmd
+		fromArgs = false
+	}
+
 	// Check simple single-command system virtualization first (when no pipes/redirections/chains).
 	if !hasComplexShellSyntax(trimmed) {
 		words := simpleFields(trimmed)
 		if len(words) > 0 {
 			exe := NormalizeCommandBinary(words[0])
+			if exe == "fusebox-logs" {
+				return r.runFuseboxLogs(words[1:], stdout, stderr)
+			}
 			if isSystemVirtTool(exe) {
 				snap, err := r.fetchSnapshot()
 				if err == nil {

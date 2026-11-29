@@ -63,6 +63,12 @@ func main() {
 		log.Fatalf("start sandbox session failed: %v", err)
 	}
 
+	if opts.PrintAgentPrompt {
+		_, _ = os.Stdout.WriteString(sess.AgentGuide)
+		_ = sess.Close()
+		return
+	}
+
 	rc, execErr := sess.Instance.Exec(ctx, sandbox.ExecRequest{
 		Command: opts.Command,
 		Cwd:     "/workspace",

@@ -364,14 +364,15 @@ func TestEndToEndReverseConnectWithPinnedTLSInsideIsolatedSandbox(t *testing.T) 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	sess, err := sandbox.StartManagedSession(ctx, sandbox.OrchestratorConfig{
-		DriverName:      "namespace",
-		StateRootDir:    stateRootDir,
-		SessionID:       "e2e-reverse-01",
-		ReverseAcceptor: revLn,
-		AuthToken:       "e2e-reverse-secret",
-		ProxyBashBin:    proxyBashBin,
-		GuestWorkspace:  "/workspace",
-		EnableSeccomp:   true,
+		DriverName:       "namespace",
+		StateRootDir:     stateRootDir,
+		SessionID:        "e2e-reverse-01",
+		ReverseAcceptor:  revLn,
+		AuthToken:        "e2e-reverse-secret",
+		ProxyBashBin:     proxyBashBin,
+		GuestWorkspace:   "/workspace",
+		EnableSeccomp:    true,
+		InjectAgentGuide: true,
 	})
 	if err != nil {
 		t.Fatalf("StartManagedSession (reverse): %v", err)
@@ -381,13 +382,21 @@ func TestEndToEndReverseConnectWithPinnedTLSInsideIsolatedSandbox(t *testing.T) 
 	var stdout, stderr bytes.Buffer
 	rc, err := sess.Instance.Exec(ctx, sandbox.ExecRequest{
 		Command: []string{"/usr/bin/python3", "-c", `
-import subprocess
+import json, subprocess
 with open("/workspace/hello.txt") as f:
     assert f.read() == "hello-reverse-pc\n"
 with open("/workspace/from_sandbox.txt", "w") as f:
     f.write("reverse-write-ok\n")
+info = json.load(open("/opt/fusebox/run/session-info.json"))
+assert info["session_id"] == "e2e-reverse-01" and info["workspace_mount"] == "/workspace", info
+guide = open("/opt/fusebox/AGENT_GUIDE.md").read()
+assert "fusebox-logs" in guide and "EFBIG" in guide, guide
+claude_md = open("/home/sandbox/.claude/CLAUDE.md").read()
+assert "/opt/fusebox/AGENT_GUIDE.md" in claude_md, claude_md
 r = subprocess.run(["bash", "-c", "python3 -c 'print(40+2)'"], cwd="/workspace", capture_output=True, text=True)
 assert r.returncode == 0 and "42" in r.stdout, r.stderr
+lg = subprocess.run(["fusebox-logs"], cwd="/workspace", capture_output=True, text=True)
+assert lg.returncode == 0 and "VPID" in lg.stdout, lg.stderr
 print("REVERSE_E2E_OK")
 `},
 		Cwd:    "/workspace",

@@ -185,6 +185,21 @@ func (a *Agent) assembleExecEnv(sess *sessionState, callerEnv map[string]string)
 		setEnv(k, v)
 	}
 
+	// When VIRTUAL_ENV points into the workspace, prepend its host bin/Scripts directory to PATH
+	// so direct argv execution (`pytest`, `python`, `pip`) resolves tools from the virtualenv on
+	// both Windows (.venv\Scripts) and POSIX (.venv/bin).
+	if venvDir, hasVenv := hasEnv("VIRTUAL_ENV"); hasVenv && strings.TrimSpace(venvDir) != "" {
+		venvBin := resolveHostVenvBinDir(venvDir)
+		if venvBin != "" {
+			curPath, _ := hasEnv("PATH")
+			if curPath == "" {
+				setEnv("PATH", venvBin)
+			} else if !pathStartsWithDir(curPath, venvBin) {
+				setEnv("PATH", venvBin+string(os.PathListSeparator)+curPath)
+			}
+		}
+	}
+
 	if !a.cfg.AllowGlobalPkgInstall {
 		_, hasVenv := hasEnv("VIRTUAL_ENV")
 		pipTarget, hasPipTarget := hasEnv("PIP_TARGET")
@@ -206,6 +221,86 @@ func (a *Agent) assembleExecEnv(sess *sessionState, callerEnv map[string]string)
 		out = append(out, k+"="+v)
 	}
 	return out, nil
+}
+
+func resolveHostVenvBinDir(venvDir string) string {
+	venvDir = filepath.Clean(venvDir)
+	if runtime.GOOS == "windows" {
+		scripts := filepath.Join(venvDir, "Scripts")
+		if st, err := os.Stat(scripts); err == nil && st.IsDir() {
+			return scripts
+		}
+		bin := filepath.Join(venvDir, "bin")
+		if st, err := os.Stat(bin); err == nil && st.IsDir() {
+			return bin
+		}
+		return scripts
+	}
+	bin := filepath.Join(venvDir, "bin")
+	if st, err := os.Stat(bin); err == nil && st.IsDir() {
+		return bin
+	}
+	scripts := filepath.Join(venvDir, "Scripts")
+	if st, err := os.Stat(scripts); err == nil && st.IsDir() {
+		return scripts
+	}
+	return bin
+}
+
+func pathStartsWithDir(pathVal, dir string) bool {
+	parts := filepath.SplitList(pathVal)
+	if len(parts) == 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(parts[0]), filepath.Clean(dir))
+	}
+	return filepath.Clean(parts[0]) == filepath.Clean(dir)
+}
+
+// resolveArgvInVenv resolves a bare executable name in execArgv[0] against VIRTUAL_ENV's host
+// bin/Scripts directory so direct argv execution (`shell="none"`) uses the virtualenv binary
+// even when Go's os/exec LookPath inspects the parent process PATH.
+func resolveArgvInVenv(execEnv []string, argv []string) []string {
+	if len(argv) == 0 || strings.ContainsAny(argv[0], `/\`) {
+		return argv
+	}
+	var venvDir string
+	for _, kv := range execEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if (runtime.GOOS == "windows" && strings.EqualFold(k, "VIRTUAL_ENV")) || k == "VIRTUAL_ENV" {
+			venvDir = strings.TrimSpace(v)
+			break
+		}
+	}
+	if venvDir == "" {
+		return argv
+	}
+	binDir := resolveHostVenvBinDir(venvDir)
+	candidates := []string{argv[0]}
+	if runtime.GOOS == "windows" {
+		lower := strings.ToLower(argv[0])
+		if lower == "python3" {
+			candidates = append(candidates, "python.exe", "python3.exe")
+		} else if lower == "pip3" {
+			candidates = append(candidates, "pip.exe", "pip3.exe")
+		}
+		if !strings.HasSuffix(lower, ".exe") && !strings.HasSuffix(lower, ".cmd") && !strings.HasSuffix(lower, ".bat") {
+			candidates = append(candidates, argv[0]+".exe", argv[0]+".cmd", argv[0]+".bat")
+		}
+	}
+	for _, cand := range candidates {
+		full := filepath.Join(binDir, cand)
+		if st, err := os.Stat(full); err == nil && !st.IsDir() {
+			out := append([]string(nil), argv...)
+			out[0] = full
+			return out
+		}
+	}
+	return argv
 }
 
 func isWorkspaceBoundaryBefore(ch byte) bool {
@@ -415,6 +510,9 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, envErr, time.Since(start))
 		return nil, envErr
 	}
+	if len(execArgv) > 0 && strings.EqualFold(strings.TrimSpace(req.Shell), "none") {
+		execArgv = resolveArgvInVenv(execEnv, execArgv)
+	}
 
 	execID := a.nextExec()
 	mp := &managedProc{
@@ -423,6 +521,8 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		sessionID: sess.id,
 		command:   rewrittenCmd,
 		cwd:       normCwd,
+		stdoutBuf: newRingBuffer(protocol.DefaultExecLogRingBytes),
+		stderrBuf: newRingBuffer(protocol.DefaultExecLogRingBytes),
 		running:   true,
 		doneCh:    make(chan struct{}),
 	}
@@ -662,6 +762,11 @@ func (p *managedProc) terminate(sig string, tree bool) error {
 func (a *Agent) pumpExecStream(sess *sessionState, mp *managedProc, streamName string, r io.Reader, seq *uint64, done chan<- struct{}) {
 	defer func() { done <- struct{}{} }()
 	a.pumpStream(r, func(data []byte, truncated bool) {
+		if streamName == "stderr" {
+			mp.stderrBuf.Write(data)
+		} else {
+			mp.stdoutBuf.Write(data)
+		}
 		sess.mu.Lock()
 		peer := sess.peer
 		sess.mu.Unlock()
@@ -756,6 +861,66 @@ func (a *Agent) handleExecStatus(_ context.Context, sess *sessionState, env *pro
 		Cwd:         mp.cwd,
 	}
 	a.recordAuditDetailed(sess.id, "exec", "exec.status", mp.cwd, mp.command, fmt.Sprintf("running=%v", running), 0, nil, time.Since(start))
+	return resp, nil
+}
+
+func (a *Agent) handleExecLogs(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
+	req, err := decodeParams[protocol.ExecLogsRequest](env.Params)
+	if err != nil {
+		return nil, err
+	}
+
+	sess.mu.Lock()
+	var mp *managedProc
+	if req.ExecID != "" {
+		mp = sess.procs[req.ExecID]
+	}
+	if mp == nil && req.HostPID > 0 {
+		for _, cand := range sess.procs {
+			if cand.pid == req.HostPID {
+				mp = cand
+				break
+			}
+		}
+	}
+	sess.mu.Unlock()
+
+	if mp == nil {
+		return protocol.ExecLogsResponse{Found: false}, nil
+	}
+
+	mp.mu.Lock()
+	running := mp.running
+	exitCode := mp.exitCode
+	mp.mu.Unlock()
+
+	stream := strings.ToLower(strings.TrimSpace(req.Stream))
+	var (
+		outBytes, errBytes []byte
+		outTrunc, errTrunc bool
+	)
+	if stream == "" || stream == "both" || stream == "stdout" {
+		outBytes, outTrunc = mp.stdoutBuf.Tail(req.TailBytes)
+	}
+	if stream == "" || stream == "both" || stream == "stderr" {
+		errBytes, errTrunc = mp.stderrBuf.Tail(req.TailBytes)
+	}
+
+	resp := protocol.ExecLogsResponse{
+		Found:           true,
+		ExecID:          mp.execID,
+		HostPID:         mp.pid,
+		Running:         running,
+		ExitCode:        exitCode,
+		Command:         a.cfg.Auditor.ScrubString(mp.command),
+		Cwd:             mp.cwd,
+		Stdout:          outBytes,
+		Stderr:          errBytes,
+		StdoutTruncated: outTrunc,
+		StderrTruncated: errTrunc,
+	}
+	a.recordAuditDetailed(sess.id, "exec", "exec.logs", mp.cwd, mp.command, fmt.Sprintf("running=%v", running), int64(len(outBytes)+len(errBytes)), nil, time.Since(start))
 	return resp, nil
 }
 

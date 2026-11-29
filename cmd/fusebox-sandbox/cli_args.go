@@ -114,6 +114,8 @@ type sandboxCLIOptions struct {
 	ListenTLS                bool
 	TLSCertFile              string
 	TLSKeyFile               string
+	InjectAgentGuide         bool
+	PrintAgentPrompt         bool
 	Command                  []string
 }
 
@@ -166,6 +168,8 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	listenTLS := fs.Bool("listen-tls", true, "Serve --listen over TLS (wss://); a persistent self-signed certificate is created in ~/.config/fusebox unless --tls-cert/--tls-key are given")
 	tlsCert := fs.String("tls-cert", "", "PEM certificate for --listen")
 	tlsKey := fs.String("tls-key", "", "PEM private key for --listen")
+	injectAgentGuide := fs.Bool("inject-agent-guide", false, "Append a compact pointer to /opt/fusebox/AGENT_GUIDE.md into session-private /home/sandbox/.claude/CLAUDE.md")
+	printAgentPrompt := fs.Bool("print-agent-prompt", false, "Connect to fusebox-agent, print the generated AGENT_GUIDE.md prompt to stdout, and exit")
 
 	if err := fs.Parse(args); err != nil {
 		return sandboxCLIOptions{}, err
@@ -241,6 +245,8 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 		ListenTLS:                *listenTLS,
 		TLSCertFile:              *tlsCert,
 		TLSKeyFile:               *tlsKey,
+		InjectAgentGuide:         *injectAgentGuide,
+		PrintAgentPrompt:         *printAgentPrompt,
 		Command:                  fs.Args(),
 	}
 	if len(opts.Command) == 0 {
@@ -313,6 +319,7 @@ func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, err
 		KeepStateDir:               o.KeepStateDir,
 		DisableAutoMountHostAgents: !o.MountHostAgents,
 		HostAgentBinds:             o.HostAgentBinds,
+		InjectAgentGuide:           o.InjectAgentGuide,
 	}, nil
 }
 
