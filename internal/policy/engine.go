@@ -145,9 +145,19 @@ func LoadFile(filePath string) (Config, error) {
 		return Config{}, err
 	}
 	cfg := DefaultConfig()
+	defaultExt := cfg.LargeFileGuardExtBytes
+	cfg.LargeFileGuardExtBytes = nil
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse policy yaml: %w", err)
 	}
+	mergedExt := make(map[string]int64, len(defaultExt)+len(cfg.LargeFileGuardExtBytes))
+	for k, v := range defaultExt {
+		mergedExt[k] = v
+	}
+	for k, v := range protocol.NormalizeExtGuardMap(cfg.LargeFileGuardExtBytes) {
+		mergedExt[k] = v
+	}
+	cfg.LargeFileGuardExtBytes = mergedExt
 	if _, err := parseSourceList(cfg.AllowedSources); err != nil {
 		return Config{}, fmt.Errorf("policy allowed_sources: %w", err)
 	}

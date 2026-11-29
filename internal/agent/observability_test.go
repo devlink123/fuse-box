@@ -114,9 +114,27 @@ func TestAgentExecLogsPerExtGuardAndVenvPath(t *testing.T) {
 	if !pathStartsWithDir(gotPath, venvBinHost) {
 		t.Fatalf("expected PATH to start with %q, got %q", venvBinHost, gotPath)
 	}
-	resolved := resolveArgvInVenv(envList, []string{"mytool", "--version"})
+	resolved := resolveArgvInVenv(envList, []string{"mytool", "--version"}, root)
 	if resolved[0] != filepath.Join(venvBinHost, fakeTool) {
 		t.Fatalf("expected venv executable %q, got %q", filepath.Join(venvBinHost, fakeTool), resolved[0])
+	}
+	// Escaping HostRoot via VIRTUAL_ENV must be rejected and keep PIP_REQUIRE_VIRTUALENV=1.
+	escapedEnv, err := ag.assembleExecEnv(sess, map[string]string{"VIRTUAL_ENV": "/workspace/../../outside-venv"})
+	if err != nil {
+		t.Fatalf("assembleExecEnv escape: %v", err)
+	}
+	sawPipRequire := false
+	for _, kv := range escapedEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, "VIRTUAL_ENV") {
+			t.Fatalf("expected escaping VIRTUAL_ENV to be dropped, got %s=%s", k, v)
+		}
+		if ok && k == "PIP_REQUIRE_VIRTUALENV" && v == "1" {
+			sawPipRequire = true
+		}
+	}
+	if !sawPipRequire {
+		t.Fatalf("expected PIP_REQUIRE_VIRTUALENV=1 when VIRTUAL_ENV escapes HostRoot")
 	}
 
 	// Connect client over loopback to verify capabilities, per-extension EFBIG, and exec.logs.

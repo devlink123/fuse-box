@@ -87,59 +87,51 @@ func applyDelegatedCgroupV2Limits(sessionID string, pid int, limits ResourceLimi
 		safeID = strconv.Itoa(pid)
 	}
 
-	// Try creating a child cgroup inside parent first; if parent cannot enable subtree_control
-	// (no-internal-process rule), fall back to sibling under filepath.Dir(parent).
+	// Try creating a child cgroup inside parent first; if parent cannot enable controllers
+	// (no-internal-process rule), fall back to a sibling under filepath.Dir(parent).
 	candidates := []string{parent}
 	if gp := filepath.Dir(parent); gp != parent && strings.HasPrefix(gp, cgroupV2Root) {
 		candidates = append(candidates, gp)
 	}
 
-	var dir string
 	var mkErr error
 	for _, base := range candidates {
 		tryDir := filepath.Join(base, "fusebox-"+safeID)
-		if err := os.Mkdir(tryDir, 0o755); err == nil {
-			// Best-effort enable controllers on base so memory/cpu/pids files appear in tryDir.
-			_ = os.WriteFile(filepath.Join(base, "cgroup.subtree_control"), []byte("+memory +cpu +pids"), 0o644)
-			if err := os.WriteFile(filepath.Join(tryDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err == nil {
-				dir = tryDir
-				break
-			}
-			_ = os.Remove(tryDir)
-		} else {
+		if err := os.Mkdir(tryDir, 0o755); err != nil {
 			mkErr = err
+			continue
 		}
-	}
-	if dir == "" {
-		if mkErr != nil {
-			return "", false, fmt.Sprintf("cgroupv2 not delegated (%v)", mkErr)
+		// Enable requested controllers individually so one unavailable controller doesn't fail the others.
+		for _, ctrl := range []string{"+memory", "+cpu", "+pids"} {
+			_ = os.WriteFile(filepath.Join(base, "cgroup.subtree_control"), []byte(ctrl), 0o644)
 		}
-		return "", false, "cgroupv2 not delegated"
-	}
-
-	var wrote []string
-	if memMax != "" {
-		if err := os.WriteFile(filepath.Join(dir, "memory.max"), []byte(memMax), 0o644); err == nil {
-			wrote = append(wrote, "memory.max="+memMax)
+		var wrote []string
+		if memMax != "" {
+			if err := os.WriteFile(filepath.Join(tryDir, "memory.max"), []byte(memMax), 0o644); err == nil {
+				wrote = append(wrote, "memory.max="+memMax)
+			}
 		}
-	}
-	if cpuMax != "" {
-		if err := os.WriteFile(filepath.Join(dir, "cpu.max"), []byte(cpuMax), 0o644); err == nil {
-			wrote = append(wrote, "cpu.max="+cpuMax)
+		if cpuMax != "" {
+			if err := os.WriteFile(filepath.Join(tryDir, "cpu.max"), []byte(cpuMax), 0o644); err == nil {
+				wrote = append(wrote, "cpu.max="+cpuMax)
+			}
 		}
-	}
-	if pidsMax != "" {
-		if err := os.WriteFile(filepath.Join(dir, "pids.max"), []byte(pidsMax), 0o644); err == nil {
-			wrote = append(wrote, "pids.max="+pidsMax)
+		if pidsMax != "" {
+			if err := os.WriteFile(filepath.Join(tryDir, "pids.max"), []byte(pidsMax), 0o644); err == nil {
+				wrote = append(wrote, "pids.max="+pidsMax)
+			}
 		}
+		if len(wrote) > 0 {
+			if err := os.WriteFile(filepath.Join(tryDir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err == nil {
+				return tryDir, true, strings.Join(wrote, ", ")
+			}
+		}
+		_ = os.Remove(tryDir)
 	}
-	if len(wrote) == 0 {
-		// Move process back to parent if possible and remove empty cgroup dir.
-		_ = os.WriteFile(filepath.Join(parent, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644)
-		_ = os.Remove(dir)
-		return "", false, "no cgroupv2 resource controllers writable"
+	if mkErr != nil {
+		return "", false, fmt.Sprintf("cgroupv2 not delegated (%v)", mkErr)
 	}
-	return dir, true, strings.Join(wrote, ", ")
+	return "", false, "no cgroupv2 resource controllers writable"
 }
 
 func isWSLKernel() bool {

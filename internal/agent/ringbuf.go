@@ -18,7 +18,6 @@ func newRingBuffer(capacity int) *ringBuffer {
 		capacity = 64 * 1024
 	}
 	return &ringBuffer{
-		buf: make([]byte, capacity),
 		cap: capacity,
 	}
 }
@@ -30,11 +29,17 @@ func (r *ringBuffer) Write(p []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.buf == nil {
+		r.buf = make([]byte, r.cap)
+	}
+
 	if len(p) >= r.cap {
+		if len(p) > r.cap || r.size > 0 {
+			r.truncated = true
+		}
 		copy(r.buf, p[len(p)-r.cap:])
 		r.start = 0
 		r.size = r.cap
-		r.truncated = true
 		return
 	}
 
