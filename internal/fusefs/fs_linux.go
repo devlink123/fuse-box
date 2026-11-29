@@ -20,9 +20,11 @@ import (
 )
 
 type inodeTable struct {
-	mu      sync.Mutex
-	nextIno uint64
-	byKey   map[string]uint64
+	// Serialize path-based buffered commits against file and directory renames.
+	renameMu sync.RWMutex
+	mu       sync.Mutex
+	nextIno  uint64
+	byKey    map[string]uint64
 }
 
 func newInodeTable() *inodeTable {
@@ -377,8 +379,7 @@ func (n *remoteNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uin
 	if (flags & syscall.O_TRUNC) != 0 {
 		expectedMtime := n.ctrl.Cache().LastReadMtime(vp)
 		return &writeBufHandle{
-			ctrl:            n.ctrl,
-			vpath:           vp,
+			node:            n,
 			mode:            0644,
 			expectedMtimeNs: expectedMtime,
 			dirty:           true,
@@ -444,8 +445,7 @@ func (n *remoteNode) Create(ctx context.Context, name string, flags uint32, mode
 	}
 	inode := n.NewInode(ctx, child, n.stableAttr(writeResp.Attr))
 	fh := &writeBufHandle{
-		ctrl:            n.ctrl,
-		vpath:           cp,
+		node:            child,
 		mode:            mode,
 		expectedMtimeNs: writeResp.Attr.MtimeNs,
 	}
@@ -497,6 +497,8 @@ func (n *remoteNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 }
 
 func (n *remoteNode) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, _ uint32) syscall.Errno {
+	n.inodes.renameMu.Lock()
+	defer n.inodes.renameMu.Unlock()
 	oldPath := n.childPath(name)
 	destNode, ok := newParent.(*remoteNode)
 	if !ok {
@@ -718,8 +720,7 @@ func (h *remoteReadHandle) Release(ctx context.Context) syscall.Errno {
 }
 
 type writeBufHandle struct {
-	ctrl            *Controller
-	vpath           string
+	node            *remoteNode
 	mode            uint32
 	expectedMtimeNs int64
 
@@ -779,34 +780,32 @@ func (h *writeBufHandle) Read(_ context.Context, dest []byte, off int64) (fuse.R
 
 func (h *writeBufHandle) commit(ctx context.Context) syscall.Errno {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if !h.dirty {
-		h.mu.Unlock()
 		return 0
 	}
-	payload := make([]byte, len(h.buf))
-	copy(payload, h.buf)
-	expMt := h.expectedMtimeNs
-	h.mu.Unlock()
+	h.node.inodes.renameMu.RLock()
+	defer h.node.inodes.renameMu.RUnlock()
+	vpath := h.node.getPath()
+	ctrl := h.node.ctrl
 
 	var resp protocol.WriteAllResponse
-	err := h.ctrl.Client().Call(ctx, h.ctrl.SessionID(), "writeall-"+uuid.NewString(), protocol.MethodFSWriteAll, protocol.WriteAllRequest{
-		Path:            h.vpath,
-		Data:            payload,
+	err := ctrl.Client().Call(ctx, ctrl.SessionID(), "writeall-"+uuid.NewString(), protocol.MethodFSWriteAll, protocol.WriteAllRequest{
+		Path:            vpath,
+		Data:            h.buf,
 		Mode:            h.mode,
-		ExpectedMtimeNs: expMt,
+		ExpectedMtimeNs: h.expectedMtimeNs,
 	}, &resp)
 	if err != nil {
 		return protocol.ToSyscallErrno(err)
 	}
 
-	h.mu.Lock()
 	h.dirty = false
 	h.expectedMtimeNs = resp.Attr.MtimeNs
-	h.mu.Unlock()
 
-	h.ctrl.Cache().InvalidatePath(h.vpath)
-	h.ctrl.Cache().PutAttr(h.vpath, resp.Attr)
-	h.ctrl.Cache().PutContent(h.vpath, payload, resp.Attr.MtimeNs)
+	ctrl.Cache().InvalidatePath(vpath)
+	ctrl.Cache().PutAttr(vpath, resp.Attr)
+	ctrl.Cache().PutContent(vpath, h.buf, resp.Attr.MtimeNs)
 	return 0
 }
 

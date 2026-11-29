@@ -79,13 +79,15 @@ export FUSEBOX_TOKEN="replace-with-strong-random-token"
   --forward 5173:5173 \
   -- claude
 
-# Or using Kiri / Docker OCI container runtime
+# Offline file task with Kiri 0.2.2 inside a dedicated Linux VM.
+# This version shares the VM's user namespace.
 ./dist/fusebox-sandbox \
   --driver kiri \
-  --oci-image node:22-bookworm-slim \
+  --oci-userns host \
+  --oci-image debian:bookworm-slim \
   --server ws://100.64.0.10:8765/v1/tunnel \
   --proxy-bash ./dist/proxy-bash \
-  -- claude
+  -- /bin/ls /workspace
 ```
 
 ### 3. Approval Channel, Interactive PTY/TUI, Firecracker Zero-NIC, and Rust Guest

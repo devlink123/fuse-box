@@ -127,17 +127,22 @@ Runs the agent inside a root-readonly, capability-dropped, network-isolated cont
 ```bash
 ./dist/fusebox-sandbox \
   --driver kiri \
-  --oci-image node:22-bookworm-slim \
+  --oci-userns host \
+  --oci-image debian:bookworm-slim \
   --oci-network none \
   --memory-mb 4096 \
   --cpus 4 \
   --server ws://100.64.0.10:8765/v1/tunnel \
   --proxy-bash ./dist/proxy-bash \
-  -- claude
+  -- /bin/ls /workspace
 ```
 
-- When `--driver kiri` is selected, `fusebox-sandbox` checks `--oci-socket`, `KIRI_SOCKET`, `~/.kiri/run/docker.sock`, or the `kiri` CLI automatically.
-- User namespace mode defaults to `keep-id` on Podman and `private` on Docker/Kiri (override with `--oci-userns`).
+- On Linux the Kiri service listens on `/run/kiri/docker.sock`. Run `kiri version` in the same Linux distribution and as the same user that will launch FuseBox. Both client and server versions should appear.
+- Kiri 0.2.2 shares its Linux host's user namespace. The example spells out the default with `--oci-userns host`. Run it in a dedicated VM when you need a separate host boundary. For a coding agent, select an image containing Claude Code and provide an API route reachable from the container. The default network mode `none` is suitable for offline tasks.
+- For OCI sessions launched by an ordinary Linux user, the distro's `/etc/fuse.conf` needs an active `user_allow_other` line so the runtime can bind the FUSE mount. Keep the session directory under a private directory, e.g. pass `--state-dir "$(mktemp -d)"`. The smoke script creates a private directory automatically.
+- To check a round trip, set `HOST_WORKSPACE` to the WSL path of a disposable directory served by the Windows agent, `FUSEBOX_SERVER` to its reachable tunnel URL, and `FUSEBOX_TOKEN` to the matching token. From the repository root, run `FUSEBOX_OCI_USERNS=host bash scripts/smoke-kiri.sh`. The check compares bytes read directly from the Windows directory with the expected output. Binaries default to `./dist`; set `FUSEBOX_BIN_DIR` to override.
+
+For the same task with a live Claude Code provider, set `FUSEBOX_CLAUDE_BIN` to an executable Linux Claude binary compatible with the image and `FUSEBOX_CLAUDE_SETTINGS` to the Windows settings file as seen by WSL. The script stages the binary and the selected provider settings in a private temporary session home. For a remote provider set `FUSEBOX_OCI_NETWORK=bridge` explicitly and ensure the endpoint is reachable from that network. Use a disposable host workspace and a host policy with `strict_templates: true` and `allowed_templates: []` for this file-only task.
 
 ### 4.3 Firecracker MicroVM Backend (`--driver firecracker`)
 
@@ -240,7 +245,7 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
 | `--oci-image` | `debian:bookworm-slim` | Container image for OCI drivers. |
 | `--oci-socket` | `""` | Explicit Docker/Kiri Unix socket path. |
 | `--oci-network` | `none` | OCI network mode (`none` keeps container network isolated). |
-| `--oci-userns` | auto | OCI user namespace mode (`keep-id` on Podman, `private` on Docker/Kiri). |
+| `--oci-userns` | auto | OCI user namespace mode. Defaults to `keep-id` on Podman, `host` on Kiri, and `private` on Docker. |
 | `--fc-bin` | `$PATH` `firecracker` | Path to `firecracker` VMM binary. |
 | `--fc-jailer` | `$PATH` `jailer` | Path to `jailer` binary. |
 | `--fc-allow-unjailed` | `false` | Permit unjailed Firecracker launch when `jailer` is unavailable. |

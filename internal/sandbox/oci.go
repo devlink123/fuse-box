@@ -7,7 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"strings"
 
 	"github.com/devlink123/fuse-box/internal/bashproxy"
 )
@@ -27,22 +29,21 @@ func NewOCIDriver(preferred string) *OCIDriver {
 
 func (d *OCIDriver) Name() string { return "oci" }
 
-// DetectOCIRuntime locates kiri (and ~/.kiri/run/docker.sock), docker, or podman.
+// DetectOCIRuntime locates Kiri, its Docker-compatible socket, Docker, or Podman.
 func DetectOCIRuntime(pref, explicitSocket string) (cliBin string, envExtra []string, err error) {
 	checkRuntime := func(name string) (string, []string, bool) {
 		switch name {
 		case "kiri":
-			if p, lErr := exec.LookPath("kiri"); lErr == nil {
-				var env []string
-				if explicitSocket != "" {
-					env = append(env, "KIRI_SOCKET="+explicitSocket)
-				}
-				return p, env, true
-			}
-			// Kiri also exposes a Docker-Engine-compatible socket at ~/.kiri/run/docker.sock!
+			// Match Kiri’s client socket search order on Linux.
 			sock := explicitSocket
 			if sock == "" {
 				sock = os.Getenv("KIRI_SOCKET")
+			}
+			if sock == "" && runtime.GOOS == "linux" {
+				const serviceSocket = "/run/kiri/docker.sock"
+				if st, err := os.Stat(serviceSocket); err == nil && st.Mode()&os.ModeSocket != 0 {
+					sock = serviceSocket
+				}
 			}
 			if sock == "" {
 				if home, hErr := os.UserHomeDir(); hErr == nil {
@@ -50,17 +51,24 @@ func DetectOCIRuntime(pref, explicitSocket string) (cliBin string, envExtra []st
 				}
 			}
 			if sock != "" {
-				if _, sErr := os.Stat(sock); sErr == nil {
+				if st, sErr := os.Stat(sock); sErr == nil && st.Mode()&os.ModeSocket != 0 {
 					if dp, dErr := exec.LookPath("docker"); dErr == nil {
-						return dp, []string{"DOCKER_HOST=unix://" + sock}, true
+						return dp, []string{"DOCKER_CONTEXT=", "DOCKER_HOST=unix://" + sock}, true
 					}
 				}
+			}
+			if p, lErr := exec.LookPath("kiri"); lErr == nil {
+				var env []string
+				if explicitSocket != "" {
+					env = append(env, "KIRI_SOCKET="+explicitSocket)
+				}
+				return p, env, true
 			}
 		case "docker":
 			if p, lErr := exec.LookPath("docker"); lErr == nil {
 				var env []string
 				if explicitSocket != "" {
-					env = append(env, "DOCKER_HOST=unix://"+explicitSocket)
+					env = append(env, "DOCKER_CONTEXT=", "DOCKER_HOST=unix://"+explicitSocket)
 				}
 				return p, env, true
 			}
@@ -260,19 +268,46 @@ func (d *OCIDriver) Start(ctx context.Context, spec SessionSpec) (Instance, erro
 	if err != nil {
 		return nil, err
 	}
-	if spec.OCIRuntime == "" || spec.OCIRuntime == "auto" {
-		switch filepath.Base(cliBin) {
-		case "kiri", "podman":
-			spec.OCIRuntime = filepath.Base(cliBin)
-		default:
-			if pref != "" && pref != "auto" {
-				spec.OCIRuntime = pref
-			} else {
-				spec.OCIRuntime = "docker"
+	// Docker contexts and sockets may also select Kiri when invoked as "docker".
+	engine := filepath.Base(cliBin)
+	if engine == "docker" && (pref == "kiri" || spec.OCIUserns != "host") {
+		cmd := exec.CommandContext(ctx, cliBin, "version", "--format", "{{json .Server}}")
+		cmd.Env = append(os.Environ(), envExtra...)
+		out, err := cmd.Output()
+		if err != nil {
+			if exitErr, ok := err.(*exec.ExitError); ok {
+				return nil, fmt.Errorf("identify OCI engine: %w (%s)", err, strings.TrimSpace(string(exitErr.Stderr)))
 			}
+			return nil, fmt.Errorf("identify OCI engine: %w", err)
+		}
+		var server struct {
+			Platform struct{ Name string }
+		}
+		if err := json.Unmarshal(out, &server); err != nil {
+			return nil, fmt.Errorf("identify OCI engine platform: %w", err)
+		}
+		if strings.EqualFold(server.Platform.Name, "Kiri") {
+			engine = "kiri"
+		} else if pref == "kiri" {
+			return nil, fmt.Errorf("requested Kiri, but the selected socket reports OCI platform %q", server.Platform.Name)
 		}
 	}
+	if engine == "kiri" && spec.OCIUserns != "" && spec.OCIUserns != "host" {
+		return nil, fmt.Errorf("Kiri lacks private user namespace support. Choose a runtime with user namespace support or explicitly select --oci-userns host to share the runtime host's user namespace")
+	}
+	spec.OCIRuntime = engine
 
+	// Docker-compatible CLIs interpret relative volume sources as volume names.
+	// Resolve the session's host paths before handing them to the runtime.
+	for _, path := range []*string{&spec.SessionStateDir, &spec.FUSEMountDir, &spec.ControlSock, &spec.VProcDir} {
+		if *path != "" {
+			abs, err := filepath.Abs(*path)
+			if err != nil {
+				return nil, err
+			}
+			*path = abs
+		}
+	}
 	seccompPath := filepath.Join(spec.SessionStateDir, "oci-seccomp.json")
 	if err := WriteOCISeccompProfile(seccompPath); err != nil {
 		return nil, err

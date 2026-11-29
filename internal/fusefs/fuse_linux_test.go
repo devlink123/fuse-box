@@ -162,6 +162,29 @@ func TestLiveFUSEMountReadWriteCaseRenameAndLargeGuard(t *testing.T) {
 		t.Fatalf("expected synthetic /proc/cpuinfo, err=%v", err)
 	}
 
+	t.Run("rename before close", func(t *testing.T) {
+		tmp := filepath.Join(mountDir, "draft.tmp")
+		f, err := os.Create(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if _, err := f.WriteString("edited draft"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, filepath.Join(mountDir, "draft.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(filepath.Join(hostDir, "draft.txt")); err != nil || string(got) != "edited draft" {
+			t.Fatalf("saved file on host: %q, %v", got, err)
+		}
+		if _, err := os.Stat(filepath.Join(hostDir, "draft.tmp")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("temporary name still exists: %v", err)
+		}
+	})
 	// Give fsnotify a brief settle before unmount.
 	time.Sleep(30 * time.Millisecond)
 }
