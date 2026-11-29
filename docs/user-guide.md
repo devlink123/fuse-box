@@ -274,6 +274,12 @@ Plaintext `ws://` is allowed silently for loopback, allowed with a warning when 
 | `--keep-state-dir` | `false` | Retain the session state directory after exit for debugging (default removes it once FUSE unmounts cleanly). |
 | `--inject-agent-guide` | `false` | Append a compact pointer to read-only `/opt/fusebox/AGENT_GUIDE.md` into session-private `/home/sandbox/.claude/CLAUDE.md`. |
 | `--print-agent-prompt` | `false` | Connect to `fusebox-agent`, print the generated capability-aware `AGENT_GUIDE.md` to stdout, and exit. |
+| `--ai-proxy` | `false` | Enable the sandbox-external allowlisted AI API reverse proxy so `--oci-network none` containers can call the AI API while keeping real API keys outside the sandbox (auto-reads `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` from `--claude-dir/settings.json` and replaces container tokens with `fusebox-proxy-managed`). |
+| `--ai-proxy-upstream` | from `--claude-dir` or `https://api.anthropic.com` | Explicit upstream AI API base URL (implies `--ai-proxy`). |
+| `--ai-proxy-port` | `18080` | Container loopback TCP port exposed for `--ai-proxy` (`http://127.0.0.1:<port>`). |
+| `--ai-proxy-allow-host` | repeatable | Additional allowlisted upstream hostname for `--ai-proxy`. |
+| `--ai-proxy-header` | repeatable | Header injected outside the sandbox as `KEY=VALUE` or `KEY=env:ENV_VAR` (replaces container auth headers). |
+| `--ai-proxy-allow-private` | `false` | Opt-in allowing `--ai-proxy` upstream to resolve to private/LAN/CGNAT IPs (blocked by default to prevent SSRF). |
 | `--fc-bin` | `$PATH` `firecracker` | Path to `firecracker` VMM binary. |
 | `--fc-jailer` | `$PATH` `jailer` | Path to `jailer` binary. |
 | `--fc-allow-unjailed` | `false` | Permit unjailed Firecracker launch when `jailer` is unavailable. |
@@ -669,13 +675,15 @@ Verified end-to-end on Ubuntu 26.04 LTS (`x86_64`) + `kiri-lite` v0.2.2 + Window
    kiri pull debian:bookworm-slim
    ```
 
-4. **Start `fusebox-sandbox` on the VPS in reverse-connect mode** (persists its self-signed cert in `~/.config/fusebox/listen-{cert,key}.pem` and prints the fingerprint + copy-paste command):
+4. **Start `fusebox-sandbox` on the VPS in reverse-connect mode** (persists its self-signed cert in `~/.config/fusebox/listen-{cert,key}.pem` and prints the fingerprint + copy-paste command; add `--ai-proxy` to keep `--oci-network none` and hold API keys outside the container):
    ```bash
-   # As user01 (open TCP 8765 in the VPS firewall, or bind 127.0.0.1:8765 and use ssh -L)
+   # As user01 (zero internet egress inside Kiri; real API key injected outside container via --ai-proxy)
    fusebox-sandbox \
      --driver kiri \
      --oci-image debian:bookworm-slim \
-     --oci-network bridge \
+     --oci-network none \
+     --ai-proxy \
+     --inject-agent-guide \
      --claude-dir "$HOME/.claude" \
      --listen 0.0.0.0:8765 \
      --token "$FUSEBOX_TOKEN" \

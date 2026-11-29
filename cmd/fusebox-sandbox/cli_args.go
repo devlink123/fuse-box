@@ -116,6 +116,12 @@ type sandboxCLIOptions struct {
 	TLSKeyFile               string
 	InjectAgentGuide         bool
 	PrintAgentPrompt         bool
+	AIProxy                  bool
+	AIProxyUpstream          string
+	AIProxyPort              int
+	AIProxyAllowHosts        []string
+	AIProxyHeaders           []string
+	AIProxyAllowPrivate      bool
 	Command                  []string
 }
 
@@ -170,6 +176,13 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	tlsKey := fs.String("tls-key", "", "PEM private key for --listen")
 	injectAgentGuide := fs.Bool("inject-agent-guide", false, "Append a compact pointer to /opt/fusebox/AGENT_GUIDE.md into session-private /home/sandbox/.claude/CLAUDE.md")
 	printAgentPrompt := fs.Bool("print-agent-prompt", false, "Connect to fusebox-agent, print the generated AGENT_GUIDE.md prompt to stdout, and exit")
+	aiProxy := fs.Bool("ai-proxy", false, "Enable sandbox-external allowlisted AI API proxy (works with --oci-network none; auto-reads & scrubs credentials from --claude-dir/settings.json)")
+	aiProxyUpstream := fs.String("ai-proxy-upstream", "", "Upstream AI API base URL for --ai-proxy (e.g. https://open.bigmodel.cn/api/anthropic; implies --ai-proxy)")
+	aiProxyPort := fs.Int("ai-proxy-port", sandbox.DefaultAIProxyGuestPort, "Container loopback TCP port for --ai-proxy")
+	var aiProxyAllowHosts, aiProxyHeaders stringList
+	fs.Var(&aiProxyAllowHosts, "ai-proxy-allow-host", "Additional allowlisted upstream host for --ai-proxy (repeatable)")
+	fs.Var(&aiProxyHeaders, "ai-proxy-header", "Header injected outside the sandbox by --ai-proxy as KEY=VALUE or KEY=env:ENV_VAR (repeatable)")
+	aiProxyAllowPrivate := fs.Bool("ai-proxy-allow-private", false, "Allow --ai-proxy upstream to resolve to loopback/LAN/CGNAT IPs (opt-in for private gateways)")
 
 	if err := fs.Parse(args); err != nil {
 		return sandboxCLIOptions{}, err
@@ -247,6 +260,12 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 		TLSKeyFile:               *tlsKey,
 		InjectAgentGuide:         *injectAgentGuide,
 		PrintAgentPrompt:         *printAgentPrompt,
+		AIProxy:                  *aiProxy || strings.TrimSpace(*aiProxyUpstream) != "",
+		AIProxyUpstream:          strings.TrimSpace(*aiProxyUpstream),
+		AIProxyPort:              *aiProxyPort,
+		AIProxyAllowHosts:        aiProxyAllowHosts,
+		AIProxyHeaders:           aiProxyHeaders,
+		AIProxyAllowPrivate:      *aiProxyAllowPrivate,
 		Command:                  fs.Args(),
 	}
 	if len(opts.Command) == 0 {
@@ -276,6 +295,26 @@ func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, err
 			RemoteHost:  "127.0.0.1",
 			RemotePort:  rp,
 		})
+	}
+	var aiHeaders map[string]string
+	if len(o.AIProxyHeaders) > 0 {
+		aiHeaders = make(map[string]string, len(o.AIProxyHeaders))
+		for _, raw := range o.AIProxyHeaders {
+			k, v, ok := strings.Cut(raw, "=")
+			k = strings.TrimSpace(k)
+			if !ok || k == "" {
+				return sandbox.OrchestratorConfig{}, fmt.Errorf("invalid --ai-proxy-header %q (expected KEY=VALUE or KEY=env:VAR)", raw)
+			}
+			if strings.HasPrefix(v, "env:") {
+				envName := strings.TrimSpace(strings.TrimPrefix(v, "env:"))
+				val, present := os.LookupEnv(envName)
+				if !present {
+					return sandbox.OrchestratorConfig{}, fmt.Errorf("--ai-proxy-header %s references unset env %q", k, envName)
+				}
+				v = val
+			}
+			aiHeaders[k] = v
+		}
 	}
 	return sandbox.OrchestratorConfig{
 		DriverName:      o.Driver,
@@ -320,6 +359,14 @@ func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, err
 		DisableAutoMountHostAgents: !o.MountHostAgents,
 		HostAgentBinds:             o.HostAgentBinds,
 		InjectAgentGuide:           o.InjectAgentGuide,
+		AIProxy: sandbox.AIProxyConfig{
+			Enabled:              o.AIProxy,
+			UpstreamURL:          o.AIProxyUpstream,
+			AllowedHosts:         o.AIProxyAllowHosts,
+			GuestPort:            o.AIProxyPort,
+			InjectHeaders:        aiHeaders,
+			AllowPrivateUpstream: o.AIProxyAllowPrivate,
+		},
 	}, nil
 }
 
