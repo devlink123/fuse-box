@@ -250,3 +250,86 @@ func TestPolicyHostRootNormalizationPOSIXAndWindowsInRawCommand(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyHardeningWrappersPkgGuardPortsAndScrubbedHooks(t *testing.T) {
+	def := DefaultConfig()
+	if def.AllowAllLocalPorts {
+		t.Fatalf("expected AllowAllLocalPorts to default to false")
+	}
+	if def.StrictTemplates {
+		t.Fatalf("expected StrictTemplates to default to false")
+	}
+
+	nonStrict := NewEngine(def, nil)
+	if nonStrict.IsPortAllowed("127.0.0.1", 5173) {
+		t.Fatalf("expected port 5173 denied when AllowedPorts is empty and AllowAllLocalPorts=false")
+	}
+	// Non-strict allows workspace python3 -c / node -e by default.
+	if _, err := nonStrict.CheckExec(context.Background(), "s1", "python3 -c 'print(1)'", nil, "/"); err != nil {
+		t.Fatalf("expected non-strict python3 -c to be allowed: %v", err)
+	}
+	if _, err := nonStrict.CheckExec(context.Background(), "s1", "node -e 'console.log(1)'", nil, "/"); err != nil {
+		t.Fatalf("expected non-strict node -e to be allowed: %v", err)
+	}
+
+	// Global / --user package installs are blocked during task phase by default.
+	for _, blockedPkg := range []string{
+		"pip install --user requests",
+		"python3 -m pip install --target=/home/sandbox/site requests",
+		"npm install -g typescript",
+		"bun install -g cowsay",
+	} {
+		if _, err := nonStrict.CheckExec(context.Background(), "s1", blockedPkg, nil, "/"); err == nil {
+			t.Fatalf("expected %q to be blocked by package install guard", blockedPkg)
+		}
+	}
+	for _, allowedPkg := range []string{
+		"pip install --target=/workspace/.venv/site requests",
+		"npm install -g --prefix=/workspace/.tools typescript",
+		"pip install -r requirements.txt",
+	} {
+		if _, err := nonStrict.CheckExec(context.Background(), "s1", allowedPkg, nil, "/"); err != nil {
+			t.Fatalf("expected %q to be allowed, got: %v", allowedPkg, err)
+		}
+	}
+
+	// Recursive wrapper unwrapping + multi-segment enforcement in strict mode.
+	strictCfg := DefaultConfig()
+	strictCfg.StrictTemplates = true
+	strictEng := NewEngine(strictCfg, nil)
+	for _, bypass := range []string{
+		"sudo python3 -c 'import os'",
+		"time nice -n 5 node -e 'process.exit(1)'",
+		`bash -c "python3 -c 'import os'"`,
+		"echo hi && openocd -f board.cfg -c program",
+	} {
+		if _, err := strictEng.CheckExec(context.Background(), "s1", bypass, nil, "/"); err == nil {
+			t.Fatalf("expected wrapper/segment bypass %q to be denied", bypass)
+		}
+	}
+
+	// Parsed hardware command matching: filename containing 'flash' does not trigger hardware_flash_or_reset,
+	// while actual 'esptool.py write_flash' does.
+	if isIrreversibleHardwareCmd("esptool.py", []string{"--help", "flash_image.bin"}) {
+		t.Fatalf("expected esptool.py --help flash_image.bin not to match hardware flash")
+	}
+	if !isIrreversibleHardwareCmd("esptool.py", []string{"write_flash", "0x0", "app.bin"}) {
+		t.Fatalf("expected esptool.py write_flash to match hardware flash")
+	}
+	if _, err := nonStrict.CheckExec(context.Background(), "s1", "esptool.py write_flash 0x0 flash_image.bin", nil, "/"); err == nil {
+		t.Fatalf("expected esptool.py write_flash to require approval")
+	}
+
+	// FilterEnv: empty AllowedEnvVars denies all unless AllowAllEnvVars=true.
+	denyEnvCfg := DefaultConfig()
+	denyEnvCfg.AllowedEnvVars = nil
+	denyEnvEng := NewEngine(denyEnvCfg, nil)
+	if out := denyEnvEng.FilterEnv(map[string]string{"CI": "1", "FOO": "bar"}); len(out) != 0 {
+		t.Fatalf("expected empty AllowedEnvVars to deny all, got %+v", out)
+	}
+	if out := nonStrict.FilterEnv(map[string]string{
+		"CI": "1", "LD_PRELOAD": "/x.so", "CLAUDE_CONFIG_DIR": "/c", "ANTHROPIC_API_KEY": "sk-ant-abc",
+	}); len(out) != 1 || out["CI"] != "1" {
+		t.Fatalf("unexpected FilterEnv output: %+v", out)
+	}
+}

@@ -102,10 +102,18 @@ Notification `rpc.cancel` with `{"target_id": "req-1042"}` aborts the in-flight 
 
 ## 3. Session & Management RPCs
 
-- `session.open`: Registers or resumes a session (`session_id`, `client_version`, `workspace_mount`). Returns `capabilities` (thresholds, host OS, case-sensitivity, supported shells, `supports_pty`) and initial `host_metrics`.
+- `session.open`: Registers or resumes a session (`session_id`, `client_version`, `workspace_mount`). Returns `capabilities` (thresholds, host OS, case-sensitivity, supported shells, `supports_pty`, optional `exec_venue` policy defaults) and initial `host_metrics`.
 - `session.close`: Releases all open file handles, kills all session-owned process trees, stops session-owned TCP forwarders, and flushes audit records.
 - `session.ping`: Liveness check returning monotonic echo + current `host_metrics`.
 - `sys.info`: Queries current host CPU cores, model, total/free RAM, workspace disk usage (`total_bytes`, `free_bytes`), hostname, username, home dir, OS/arch, and IANA timezone / UTC offset.
+
+### Guest Control Socket Ops (`ctrl.sock`)
+
+Inside the sandbox guest runtime, `fusebox-fused` exposes a local Unix domain socket (`ctrl.sock`, newline-delimited JSON) for `proxy-bash`:
+- `snapshot`: returns cached `HostMetrics`, active session `exec.list`, virtual workspace mount info, and merged `exec_venue` (`VenueConfig`).
+- `kill_vpid`: forwards `exec.signal` for a virtual sandbox PID to host `fusebox-agent`.
+- `invalidate_prefix`: invalidates local guest FUSE attr/dir/negative caches under a workspace path prefix.
+- `set_venue_config`: dynamically updates active `exec_venue` settings (`default_phase`, `ai_agent_prefixes`, `host_local_prefixes`, `host_local_tools`, `container_only_prefixes`, `container_only_tools`) in `fusebox-fused` without restarting the mount.
 
 ### Guest Audit Telemetry Notification (`audit.report`)
 
@@ -158,6 +166,9 @@ All guest paths are virtual workspace-relative paths (e.g., `/src/main.go` or `/
 - `fs.rmdir`: `{ "path": "/sub" }` -> `{}`.
 - `fs.rename`: `{ "old_path": "/a.cs", "new_path": "/A.cs" }` -> `{ "attr": FileAttr }` (performs two-step rename when only casing differs on case-insensitive hosts).
 - `fs.read_link`: `{ "path": "/link" }` -> `{ "target": "sub/file.txt" }` (rejects targets escaping workspace root).
+- `fs.symlink`: `{ "path": "/link", "target": "sub/file.txt" }` -> `{ "attr": FileAttr }` (rejects targets escaping workspace root).
+- `fs.link`: `{ "old_path": "/a.txt", "new_path": "/b.txt" }` -> `{ "attr": FileAttr }` (creates a confined workspace hardlink).
+- `fs.set_mode`: `{ "path": "/script.sh", "mode": 493 }` -> `{ "attr": FileAttr }` (persists POSIX execute bit / `0755` across Windows hosts via metadata or host `chmod`).
 
 ### Reverse Watch Notification (Host -> Guest)
 - `fs.watch_event`: `{ "events": [{ "path": "/src/gen.cs", "op": "create|write|remove|rename" }] }` — triggers immediate guest attribute, directory, and negative cache invalidation.

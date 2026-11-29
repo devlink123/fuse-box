@@ -298,7 +298,6 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		"--cap-drop ALL",
 		"no-new-privileges",
 		"--network none",
-		"--userns private",
 		"--read-only",
 		"--tmpfs /tmp:rw,noexec,nosuid,size=256m",
 		"/tmp/run:/opt/fusebox/run:ro",
@@ -306,6 +305,15 @@ func TestClaudeGlobalWhitelistAndOCIFirecrackerSpecs(t *testing.T) {
 		if !strings.Contains(joined, wantFlag) {
 			t.Fatalf("missing OCI hardening flag %q in: %s", wantFlag, joined)
 		}
+	}
+	// Vanilla Docker rejects `--userns private`, so default docker omits `--userns` unless explicitly set.
+	if strings.Contains(joined, "--userns") {
+		t.Fatalf("default docker run args must omit --userns, got: %s", joined)
+	}
+	privSpec := spec
+	privSpec.OCIUserns = "private"
+	if !strings.Contains(strings.Join(BuildOCIRunArgs(privSpec, "fusebox-priv", seccompPath, "/tmp/shims"), " "), "--userns private") {
+		t.Fatalf("explicit OCIUserns=private must emit --userns private")
 	}
 	podmanSpec := spec
 	podmanSpec.OCIRuntime = "podman"
@@ -522,6 +530,68 @@ PY
 	for _, want := range []string{"MOUNT_TMPFS_DENIED", "BIND_OVER_ETC_DENIED", "SYSROOT_READONLY", "NEW_MOUNT_API_BLOCKED"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("missing %q in output:\n%s\nSTDERR:\n%s", want, out, stderr.String())
+		}
+	}
+}
+
+func TestNamespaceSandboxExtraBindsReadOnly(t *testing.T) {
+	stateDir := t.TempDir()
+	wsDir := filepath.Join(stateDir, "ws")
+	roDir := filepath.Join(stateDir, "ro_tools")
+	vprocDir := filepath.Join(stateDir, "vproc")
+	for _, dir := range []string{wsDir, roDir} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(roDir, "tool.txt"), []byte("RO_BIND_OK"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := vproc.MaterializeOverlay(vprocDir, protocol.HostMetrics{Hostname: "bind-box", Username: "dev"}, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	drv := NewNamespaceDriver()
+	inst, err := drv.Start(context.Background(), SessionSpec{
+		SessionID:       "ns-extrabind",
+		SessionStateDir: stateDir,
+		FUSEMountDir:    wsDir,
+		VProcDir:        vprocDir,
+		GuestWorkspace:  "/workspace",
+		EnableSeccomp:   true,
+		ExtraBinds: []BindMount{
+			{Host: roDir, Guest: "/opt/customtools", ReadOnly: true},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NamespaceDriver.Start: %v", err)
+	}
+	defer inst.Stop(context.Background())
+
+	var stdout, stderr bytes.Buffer
+	script := `
+set -e
+cat /opt/customtools/tool.txt
+echo ""
+if touch /opt/customtools/write_attempt 2>/dev/null; then
+  echo "RO_BIND_WRITABLE_BUG"
+  exit 1
+fi
+echo "RO_BIND_ENFORCED"
+`
+	rc, err := inst.Exec(context.Background(), ExecRequest{
+		Command: []string{"/usr/bin/bash", "-c", script},
+		Cwd:     "/workspace",
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+	})
+	if err != nil || rc != 0 {
+		t.Fatalf("exec failed rc=%d err=%v\nSTDOUT:\n%s\nSTDERR:\n%s", rc, err, stdout.String(), stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{"RO_BIND_OK", "RO_BIND_ENFORCED"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in output:\n%s", want, out)
 		}
 	}
 }

@@ -40,7 +40,8 @@ type ClientConfig struct {
 	TLSConfig           *tls.Config
 	MaxInFlight         int
 	SimulatedRTT        time.Duration
-	RetryBackoffs       []time.Duration // default: [0s, 1s, 3s] per design doc
+	RetryBackoffs       []time.Duration // default: [0s, 1s, 3s, 6s, 15s, 30s] (~55-60s bounded grace)
+	GracePeriod         time.Duration   // optional max reconnect window; 0 uses sum of RetryBackoffs
 	DialTimeout         time.Duration
 	RequestHandler      RequestHandler
 	NotificationHandler NotificationHandler
@@ -62,7 +63,10 @@ type Client struct {
 
 func NewClient(cfg ClientConfig) *Client {
 	if len(cfg.RetryBackoffs) == 0 {
-		cfg.RetryBackoffs = []time.Duration{0, 1 * time.Second, 3 * time.Second}
+		cfg.RetryBackoffs = []time.Duration{0, 1 * time.Second, 3 * time.Second, 6 * time.Second, 15 * time.Second, 30 * time.Second}
+		if cfg.GracePeriod <= 0 {
+			cfg.GracePeriod = 60 * time.Second
+		}
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 10 * time.Second
@@ -160,7 +164,11 @@ func (c *Client) onPeerClosed(closedPeer *Peer, closeErr error) {
 }
 
 func (c *Client) reconnectLoop(lastErr error) {
+	started := time.Now()
 	for _, wait := range c.cfg.RetryBackoffs {
+		if c.cfg.GracePeriod > 0 && time.Since(started) >= c.cfg.GracePeriod {
+			break
+		}
 		c.mu.RLock()
 		isClosed := c.closed
 		c.mu.RUnlock()

@@ -28,19 +28,20 @@ const (
 )
 
 type nsInitPayload struct {
-	RootfsDir      string   `json:"rootfs_dir"`
-	FUSEMountDir   string   `json:"fuse_mount_dir"`
-	VProcDir       string   `json:"vproc_dir"`
-	ShimDir        string   `json:"shim_dir"`
-	ControlSock    string   `json:"control_sock"`
-	HomeDir        string   `json:"home_dir"`
-	TmpDir         string   `json:"tmp_dir"`
-	GuestWorkspace string   `json:"guest_workspace"`
-	Hostname       string   `json:"hostname"`
-	Cwd            string   `json:"cwd"`
-	Command        []string `json:"command"`
-	Env            []string `json:"env"`
-	EnableSeccomp  bool     `json:"enable_seccomp"`
+	RootfsDir      string      `json:"rootfs_dir"`
+	FUSEMountDir   string      `json:"fuse_mount_dir"`
+	VProcDir       string      `json:"vproc_dir"`
+	ShimDir        string      `json:"shim_dir"`
+	ControlSock    string      `json:"control_sock"`
+	HomeDir        string      `json:"home_dir"`
+	TmpDir         string      `json:"tmp_dir"`
+	GuestWorkspace string      `json:"guest_workspace"`
+	Hostname       string      `json:"hostname"`
+	Cwd            string      `json:"cwd"`
+	Command        []string    `json:"command"`
+	Env            []string    `json:"env"`
+	EnableSeccomp  bool        `json:"enable_seccomp"`
+	ExtraBinds     []BindMount `json:"extra_binds,omitempty"`
 }
 
 type nsDaemonRequest struct {
@@ -532,6 +533,45 @@ func setupNamespaceRootAndExec(cfg nsInitPayload) error {
 		return fmt.Errorf("bind FUSE workspace: %w", err)
 	}
 
+	// 9b. Optional caller-supplied extra bind mounts (e.g., Node/Claude toolchains in namespace driver).
+	for _, b := range cfg.ExtraBinds {
+		cleanedGuest := filepath.Clean(b.Guest)
+		if cleanedGuest == "/" || !strings.HasPrefix(cleanedGuest, "/") {
+			return fmt.Errorf("invalid extra bind guest path %q", b.Guest)
+		}
+		dst := filepath.Join(newRoot, strings.TrimPrefix(cleanedGuest, "/"))
+		relCheck, relErr := filepath.Rel(newRoot, dst)
+		if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("extra bind escapes rootfs: %q", b.Guest)
+		}
+		info, sErr := os.Stat(b.Host)
+		if sErr != nil {
+			return fmt.Errorf("stat extra bind %q: %w", b.Host, sErr)
+		}
+		if info.IsDir() {
+			if err := os.MkdirAll(dst, 0755); err != nil {
+				return fmt.Errorf("mkdir extra bind %q: %w", dst, err)
+			}
+		} else {
+			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+				return fmt.Errorf("mkdir parent extra bind %q: %w", dst, err)
+			}
+			f, fErr := os.OpenFile(dst, os.O_CREATE|os.O_RDONLY, 0644)
+			if fErr != nil {
+				return fmt.Errorf("touch extra bind %q: %w", dst, fErr)
+			}
+			_ = f.Close()
+		}
+		if err := syscall.Mount(b.Host, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+			return fmt.Errorf("bind extra mount %s -> %s: %w", b.Host, b.Guest, err)
+		}
+		if b.ReadOnly {
+			if err := remountReadonly(dst); err != nil {
+				return fmt.Errorf("remount readonly %s: %w", b.Guest, err)
+			}
+		}
+	}
+
 	// 10. pivot_root into newRoot and detach old host root completely!
 	putOld := filepath.Join(newRoot, ".old_root")
 	if err := os.MkdirAll(putOld, 0700); err != nil {
@@ -814,8 +854,16 @@ func (i *namespaceInstance) Exec(ctx context.Context, req ExecRequest) (int, err
 	if tz == "" {
 		tz = "UTC"
 	}
+	guestPath := "/opt/fusebox/shims:/home/sandbox/.local/bin"
+	for _, p := range i.spec.ExtraPathDirs {
+		if p != "" {
+			guestPath += ":" + p
+		}
+	}
+	guestPath += ":/usr/local/bin:/usr/bin:/bin"
+
 	envMap := map[string]string{
-		"PATH":                      "/opt/fusebox/shims:/usr/local/bin:/usr/bin:/bin",
+		"PATH":                      guestPath,
 		"HOME":                      "/home/sandbox",
 		"TMPDIR":                    "/tmp",
 		"USER":                      i.spec.HostMetrics.Username,
@@ -857,6 +905,7 @@ func (i *namespaceInstance) Exec(ctx context.Context, req ExecRequest) (int, err
 			Command:        req.Command,
 			Env:            envList,
 			EnableSeccomp:  i.spec.EnableSeccomp,
+			ExtraBinds:     i.spec.ExtraBinds,
 		},
 	})
 	if err != nil {
@@ -983,13 +1032,23 @@ func (i *namespaceInstance) Exec(ctx context.Context, req ExecRequest) (int, err
 	return resp.ExitCode, nil
 }
 
-func (i *namespaceInstance) Stop(_ context.Context) error {
+func (i *namespaceInstance) Stop(ctx context.Context) error {
 	i.stopOnce.Do(func() {
 		if i.lifelineW != nil {
 			_ = i.lifelineW.Close()
 		}
 		if i.daemonCmd != nil && i.daemonCmd.Process != nil {
-			_ = i.daemonCmd.Wait()
+			waitDone := make(chan struct{})
+			go func() {
+				_ = i.daemonCmd.Wait()
+				close(waitDone)
+			}()
+			select {
+			case <-waitDone:
+			case <-ctx.Done():
+				_ = i.daemonCmd.Process.Kill()
+				<-waitDone
+			}
 		}
 		_ = os.Remove(i.daemonSock)
 		if i.shortDaemonDir != "" {

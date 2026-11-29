@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use fusebox_protocol::control::SysSnapshotResult;
 use fusebox_protocol::{
     method, AuditReportNotification, BatchStatRequest, BatchStatResponse, Capabilities, DirEntry,
-    Envelope, Errno, ExecExitNotification, ExecOutputNotification, FileAttr, HostMetrics,
-    ListDirRequest, ListDirResponse, RpcError, SessionCloseRequest, SessionOpenRequest,
-    SessionOpenResponse, StatRequest, WatchEventBatch, VERSION,
+    Envelope, Errno, ExecExitNotification, ExecOutputNotification, ExecVenueConfig, FileAttr,
+    HostMetrics, ListDirRequest, ListDirResponse, RpcError, SessionCloseRequest,
+    SessionOpenRequest, SessionOpenResponse, StatRequest, WatchEventBatch, VERSION,
 };
 use fusebox_transport::{Client, ClientConfig, PortForwarder, State};
 use tokio::sync::mpsc;
@@ -65,6 +65,7 @@ pub(crate) enum ExecEvent {
 struct Shared {
     caps: Capabilities,
     metrics: HostMetrics,
+    venue_override: Option<ExecVenueConfig>,
     subs: HashMap<String, mpsc::UnboundedSender<ExecEvent>>,
     orphans: HashMap<String, Vec<ExecEvent>>,
 }
@@ -214,6 +215,17 @@ impl Controller {
 
     pub(crate) fn set_host_metrics(&self, m: HostMetrics) {
         self.shared.lock().unwrap().metrics = m;
+    }
+
+    pub(crate) fn set_venue_config(&self, cfg: ExecVenueConfig) {
+        self.shared.lock().unwrap().venue_override = Some(cfg);
+    }
+
+    pub(crate) fn venue_config(&self) -> Option<ExecVenueConfig> {
+        let s = self.shared.lock().unwrap();
+        s.venue_override
+            .clone()
+            .or_else(|| s.caps.exec_venue.clone())
     }
 
     pub fn is_expired(&self) -> bool {
@@ -431,6 +443,7 @@ impl Controller {
             capabilities: self.capabilities(),
             host_metrics: metrics,
             processes: Vec::new(),
+            venue_config: self.venue_config(),
         }
     }
 }

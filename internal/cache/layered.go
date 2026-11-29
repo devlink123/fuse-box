@@ -97,14 +97,17 @@ func (c *LayeredCache) AdaptToRTT(rtt time.Duration) {
 	case rtt >= 80*time.Millisecond:
 		c.cfg.AttrTTL = 10 * time.Second
 		c.cfg.NegativeTTL = 8 * time.Second
+		c.cfg.DirTTL = 30 * time.Second
 		c.cfg.ContentTTL = 10 * time.Second
 	case rtt >= 30*time.Millisecond:
 		c.cfg.AttrTTL = 5 * time.Second
 		c.cfg.NegativeTTL = 5 * time.Second
+		c.cfg.DirTTL = 15 * time.Second
 		c.cfg.ContentTTL = 6 * time.Second
 	default:
 		c.cfg.AttrTTL = 2 * time.Second
 		c.cfg.NegativeTTL = 2 * time.Second
+		c.cfg.DirTTL = 5 * time.Second
 		c.cfg.ContentTTL = 3 * time.Second
 	}
 }
@@ -254,6 +257,7 @@ func (c *LayeredCache) ClearReadMtime(vpath string) {
 }
 
 // InvalidatePath invalidates a specific path, its negative entry, content, and parent directory listing.
+// LastReadMtime is intentionally preserved so optimistic mtime conflict checks still catch concurrent edits.
 func (c *LayeredCache) InvalidatePath(vpath string) {
 	k := normKey(vpath)
 	parent := path.Dir(k)

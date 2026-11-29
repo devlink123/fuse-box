@@ -191,8 +191,13 @@ Firecracker microVMs never get a network interface (`network-interfaces` is alwa
 |---|---|---|
 | `--listen` | `127.0.0.1:8765` | TCP address to bind WebSocket server (`/v1/tunnel`). |
 | `--root` | `.` | Host project directory confined and mapped to guest `/workspace`. |
-| `--token` | `$FUSEBOX_TOKEN` | Shared Bearer token required on WebSocket handshake. |
+| `--token` | `$FUSEBOX_TOKEN` | Shared Bearer token required on WebSocket handshake (startup refuses empty token unless `--allow-insecure-no-token` is set). |
+| `--allow-insecure-no-token` | `false` | Opt-out permitting unauthenticated local debugging without `--token` / `$FUSEBOX_TOKEN`. |
 | `--policy` | `""` | Path to YAML security policy file (uses built-in defaults when omitted). |
+| `--strict-policy` | `false` | Require every pushed-down command to match `allowed_templates` and block inline eval (`python3 -c`, `node -e`). |
+| `--allow-all-local-ports` | `false` | Permit `--forward` tunneling to any localhost TCP port instead of policy `allowed_ports`. |
+| `--disable-session-home-isolation` | `false` | Opt-out of isolating per-session host `HOME` / `USERPROFILE` / `APPDATA` / `TMP` on pushed-down commands. |
+| `--disable-pkg-guard` | `false` | Opt-out allowing `pip --user` and global `npm`/`pnpm`/`yarn`/`bun` installs during `task` phase. |
 | `--audit-db` | `""` | SQLite database file path for real-time WAL audit logging. |
 | `--read-only` | `false` | Reject all mutating file RPCs (`EACCES`). |
 | `--windows-semantics` | `false` (auto `true` on Windows) | Enforce NTFS reserved names, illegal chars, and case-insensitivity on POSIX hosts. |
@@ -226,13 +231,15 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
 
 | Flag | Default | Description |
 |---|---|---|
-| `--driver` | `namespace` | Backend: `namespace`, `oci`, `kiri`, `docker`, `podman`, or `firecracker`. |
+| `--driver` | `auto` | Sandbox backend: `auto` (probes `kiri -> docker -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
 | `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). |
 | `--token` | `$FUSEBOX_TOKEN` | Tunnel Bearer authentication token. |
 | `--session` | auto `sess-<uuid>` | Explicit session ID (useful for deterministic log correlation). |
 | `--state-dir` | `$TMPDIR/fusebox-sessions` | Host directory storing per-session mounts, shims, and chroots. |
 | `--proxy-bash` | auto-detected | Path to `proxy-bash` binary. |
-| `--claude-dir` | `""` | Optional host `~/.claude` directory synced via portable whitelist (`CLAUDE.md`, `settings.json`, `agents/`, `commands/`, `hooks/` — never `.credentials.json` or `sessions/`). |
+| `--claude-dir` | `""` | Optional host `~/.claude` directory synced via portable whitelist into session-private `/home/sandbox/.claude` (`CLAUDE.md`, `settings.json`, `agents/`, `commands/` — never `.credentials.json` or `sessions/`, never live bind-mounted; strips Windows-only `CLAUDE_CODE_USE_POWERSHELL_TOOL` automatically). |
+| `--mount-host-agents` | `true` | Default host-agent reuse: automatically discover host-installed coding agent binaries/version directories (e.g. `~/.local/share/claude`, `~/.local/share/cursor-agent`, `~/.bun`, companion Node runtime) and bind-mount them **read-only** into executable `/opt/fusebox/agents/<name>` while creating symlinks under session-private `/home/sandbox/.local/bin`. Never mounts host `$HOME` or live `~/.claude`; validates host `noexec` and userns/UID execute permissions. |
+| `--agent-bind` | repeatable | Explicitly bind a host-installed agent directory or binary read-only as `NAME=HOST_PATH` under `/opt/fusebox/agents/<name>` (e.g. `--agent-bind claude=/home/box/.local/share/claude`). Rejects `$HOME`, `/tmp`, and `noexec`/unreadable paths. |
 | `--seccomp` | `true` | Enable BPF/OCI seccomp syscall filter. |
 | `--memory-mb` | `2048` | Memory limit in MiB (OCI / Firecracker). |
 | `--cpus` | `2.0` | CPU limit (OCI / Firecracker). |
@@ -240,13 +247,29 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
 | `--oci-image` | `debian:bookworm-slim` | Container image for OCI drivers. |
 | `--oci-socket` | `""` | Explicit Docker/Kiri Unix socket path. |
 | `--oci-network` | `none` | OCI network mode (`none` keeps container network isolated). |
-| `--oci-userns` | auto | OCI user namespace mode (`keep-id` on Podman, `private` on Docker/Kiri). |
+| `--oci-userns` | auto | OCI user namespace mode (`keep-id` on Podman, `host` on Kiri, omitted on Docker unless explicitly set so vanilla Docker Engine works out of the box). |
+| `--oci-user` | current `uid:gid` | Explicit container `uid[:gid]` passed via `--user` for OCI/Kiri runs. |
+| `--bind` | repeatable | Bind-mount a host directory or file (`HOST:GUEST[:ro\|rw]`) into both `oci`/`kiri` and `namespace` sandboxes (useful for staging read-only Node/agent CLIs). |
+| `--phase` | `task` (`task` \| `setup`) | Initial execution venue phase (`task` defaults to host push-down; `setup` keeps execution in container). Dynamic override via `FUSEBOX_PHASE` or `ctrl.sock` `set_venue_config`. |
+| `--agent-prefix` | repeatable | Extra AI agent filesystem prefix kept inside container (supplementing `/home/sandbox`). |
+| `--host-local-prefix` | repeatable | Host-local filesystem prefix routed to `fusebox-agent` even when referencing host paths. |
+| `--host-local-tool` | repeatable | Host-local executable name forced to execute via `fusebox-agent`. |
+| `--keep-state-dir` | `false` | Retain the session state directory after exit for debugging (default removes it once FUSE unmounts cleanly). |
 | `--fc-bin` | `$PATH` `firecracker` | Path to `firecracker` VMM binary. |
 | `--fc-jailer` | `$PATH` `jailer` | Path to `jailer` binary. |
 | `--fc-allow-unjailed` | `false` | Permit unjailed Firecracker launch when `jailer` is unavailable. |
 | `--fc-kernel` | `""` | Path to Firecracker `vmlinux` kernel image. |
 | `--fc-rootfs` | `""` | Path to Firecracker ext4 rootfs image. |
 | `--simulated-rtt` | `0` | Artificial RTT injection on guest tunnel client. |
+
+#### Default Mode: Reusing VPS/WSL Host-Installed Agent CLIs Inside Kiri / Namespace Containers
+
+Rather than reinstalling Claude Code, Codex, Cursor Agent, or Agy inside every Kiri container image, install and upgrade them once on the Linux VPS/WSL host and keep `--mount-host-agents` enabled (the default):
+
+- **Process stays inside the sandbox**: `claude` executes inside Kiri/Namespace (never directly on the host), so it still only sees `/workspace` (FUSE) and `/home/sandbox`.
+- **Read-only narrow version binds**: `fusebox-sandbox` resolves the real version/package directory (such as `~/.local/share/claude` or `~/.local/share/cursor-agent`, plus `~/.nvm/versions/node/<ver>` when a JS entrypoint requires Node) and mounts it `:ro` under executable `/opt/fusebox/agents/<name>` (never under `noexec` `/tmp`, never binding host `$HOME`).
+- **Session-isolated `HOME` and `.claude`**: `HOME` remains `/home/sandbox`, each session gets its own writable `/home/sandbox/.claude` seeded once via `--claude-dir` (live-binding `~/.claude` onto `/home/sandbox/.claude` is rejected to prevent lock contention and history corruption), and symlinks are staged into `/home/sandbox/.local/bin` on `PATH` right after `/opt/fusebox/shims`.
+- **Permission check under userns / `--oci-user`**: When running under a different container UID or `--userns private`, ensure the host agent directory is world-readable/executable (`chmod -R a+rX ~/.local/share/claude`). Upgrades happen on the VPS host (or against a writable install in `--phase setup`).
 
 ### 5.4 Standalone `fusebox-fused` (Advanced / Custom Sandboxes)
 
@@ -301,7 +324,11 @@ Create a `policy.yaml` file and pass `--policy ./policy.yaml` to `fusebox-agent 
 
 ```yaml
 # Require every pushed-down command to match an entry in allowed_templates.
-strict_templates: true
+# Default is false (non-strict interactive dev mode); enable true or --strict-policy for hardened lock-down.
+strict_templates: false
+
+# Explicitly block inline eval flags (node -e/--eval, python3 -c) even when strict_templates is false.
+block_inline_eval: false
 
 # Block file/directory deletions unless an approval callback authorizes them.
 require_delete_approval: false
@@ -319,18 +346,30 @@ path_rules:
     access: "ro"
 
 # Environment variables permitted to cross from sandbox proxy-bash to the Host PC.
+# Empty list denies all guest env vars unless allow_all_env_vars: true.
+allow_all_env_vars: false
 allowed_env_vars:
   - "CI"
   - "TERM"
   - "NO_COLOR"
   - "RUST_LOG"
-  - "GOFLAGS"
-  - "CGO_ENABLED"
   - "GOOS"
   - "GOARCH"
   - "NODE_ENV"
   - "PYTHONPATH"
+  - "VIRTUAL_ENV"
+  - "PIP_TARGET"
   - "TZ"
+
+# Optional exec-venue overrides (see docs/exec-venue-policy.md).
+exec_venue:
+  default_phase: "task"
+  ai_agent_prefixes: ["/opt/node", "/opt/claude"]
+  container_only_tools: ["apt", "apt-get", "dpkg", "systemctl", "claude", "codex", "agy", "cursor-agent"]
+  host_local_tools: ["vivado", "xsdb", "openocd", "dfu-util", "pyocd", "esptool", "esptool.py"]
+  host_local_prefixes: ["/opt/Xilinx", "C:\\Xilinx"]
+  isolate_session_home: true
+  allow_global_pkg_install: false
 
 # Restrict which Host PC localhost TCP ports can be dialed via --forward.
 allow_all_local_ports: false
@@ -464,3 +503,4 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 | `ESTALE (stale file handle)` on file save | File was modified concurrently on the Host PC since the agent last read it | Re-read `/workspace/<file>` to refresh cached `mtime_ns` and re-apply the edit. |
 | `EACCES: command requires interactive approval` | Command matched a `require_approval: true` template (e.g., `openocd`, `dfu-util`, `esptool.py`) and the approval channel denied it (no TTY, no webhook, timeout, or operator said no) | Start `fusebox-agent` with `--approval-mode tty` (interactive terminal), or `--approval-mode webhook --approval-webhook-url ...`; see section 5.1. |
 | `SyncClaudeGlobalDir` conflict error | Both host `~/.claude/<file>` and sandbox copy changed during the same session | Reconcile the conflicting file manually or use a clean `--state-dir` / omit `--claude-dir`. |
+| WSL2 `fusebox-sandbox` times out connecting to Windows `fusebox-agent.exe` (`172.19.0.1`) | Windows Firewall blocks inbound traffic from the WSL2 NAT `vEthernet (WSL)` interface, and WSL2 `127.0.0.1` is isolated in NAT mode | Either add a scoped Windows Firewall inbound rule / enable WSL2 `networkingMode=mirrored`, or tunnel over SSH (`ssh -R` / Tailscale) between the guest and host. |

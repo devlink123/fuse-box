@@ -15,56 +15,331 @@ import (
 	"github.com/devlink123/fuse-box/internal/protocol"
 )
 
-func (a *Agent) assembleExecEnv(callerEnv map[string]string) []string {
-	merged := make(map[string]string)
-	for _, key := range a.cfg.PassHostEnvKeys {
-		if val, ok := os.LookupEnv(key); ok {
-			merged[key] = val
+var translatedTargetEnvKeys = map[string]struct{}{
+	"VIRTUAL_ENV":       {},
+	"PYTHONPATH":        {},
+	"PYTHONUSERBASE":    {},
+	"PIP_TARGET":        {},
+	"PIP_CACHE_DIR":     {},
+	"NPM_CONFIG_PREFIX": {},
+	"BUN_INSTALL":       {},
+	"CARGO_HOME":        {},
+	"GOPATH":            {},
+}
+
+func (a *Agent) translateWorkspaceToken(tok string) (string, error) {
+	if runtime.GOOS == "windows" {
+		if tok == "/dev/null" {
+			return "NUL", nil
+		}
+		if tok == "/proc" || strings.HasPrefix(tok, "/proc/") {
+			return "", protocol.NewErrnoError(protocol.ErrnoNOTSUP, fmt.Sprintf("%q has no Windows native equivalent", tok))
 		}
 	}
-	for k, v := range a.cfg.Policy.FilterEnv(callerEnv) {
-		merged[k] = v
+	ws := a.cfg.Mapper.WorkspacePrefix()
+	hostRoot := a.cfg.Mapper.HostRoot()
+	if ws == "" || ws == "/" {
+		return tok, nil
 	}
-	for k, v := range a.cfg.FixedEnv {
-		merged[k] = v
+	if tok == ws {
+		return hostRoot, nil
 	}
-	out := make([]string, 0, len(merged))
-	for k, v := range merged {
-		out = append(out, k+"="+v)
+	if strings.HasPrefix(tok, ws+"/") {
+		rel := strings.TrimPrefix(tok, ws+"/")
+		return filepath.Join(hostRoot, filepath.FromSlash(rel)), nil
+	}
+	return tok, nil
+}
+
+func (a *Agent) translateHostEnv(callerEnv map[string]string) map[string]string {
+	if len(callerEnv) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(callerEnv))
+	ws := a.cfg.Mapper.WorkspacePrefix()
+	isAllowedHostLocal := func(seg string) bool {
+		if a.cfg.ExecVenue == nil {
+			return false
+		}
+		normSeg := strings.ReplaceAll(seg, `\`, `/`)
+		for _, pfx := range a.cfg.ExecVenue.HostLocalPrefixes {
+			p := strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(pfx), `\`, `/`), "/")
+			if p == "" {
+				continue
+			}
+			if runtime.GOOS == "windows" {
+				if strings.EqualFold(normSeg, p) || (len(normSeg) > len(p) && strings.EqualFold(normSeg[:len(p)], p) && normSeg[len(p)] == '/') {
+					return true
+				}
+			} else if normSeg == p || strings.HasPrefix(normSeg, p+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	isAgentSegment := func(seg string) bool {
+		if seg == "/home/sandbox" || strings.HasPrefix(seg, "/home/sandbox/") {
+			return true
+		}
+		if a.cfg.ExecVenue == nil {
+			return false
+		}
+		for _, pfx := range a.cfg.ExecVenue.AIAgentPrefixes {
+			p := strings.TrimRight(strings.TrimSpace(pfx), "/")
+			if p != "" && (seg == p || strings.HasPrefix(seg, p+"/")) {
+				return true
+			}
+		}
+		return false
+	}
+	for k, v := range callerEnv {
+		upper := strings.ToUpper(strings.TrimSpace(k))
+		if _, isTarget := translatedTargetEnvKeys[upper]; isTarget {
+			var parts []string
+			for _, seg := range strings.Split(v, ":") {
+				if seg == "" || isAgentSegment(seg) {
+					continue
+				}
+				if ws != "" && (seg == ws || strings.HasPrefix(seg, ws+"/")) {
+					if tr, err := a.translateWorkspaceToken(seg); err == nil {
+						parts = append(parts, tr)
+					}
+					continue
+				}
+				if isAllowedHostLocal(seg) {
+					parts = append(parts, filepath.FromSlash(seg))
+					continue
+				}
+				// Keep only relative segments; drop arbitrary guest absolute paths (/usr, /tmp, ...).
+				if !strings.HasPrefix(seg, "/") && filepath.VolumeName(seg) == "" && !strings.HasPrefix(seg, `\`) {
+					parts = append(parts, seg)
+				}
+			}
+			if len(parts) > 0 {
+				out[k] = strings.Join(parts, string(os.PathListSeparator))
+			}
+			continue
+		}
+		out[k] = v
 	}
 	return out
 }
 
-func (a *Agent) translateGuestWorkspaceRefs(cmdStr string, argv []string) (string, []string) {
-	ws := a.cfg.Mapper.WorkspacePrefix()
-	hostRootSlash := filepath.ToSlash(a.cfg.Mapper.HostRoot())
-	if ws == "" || ws == "/" || ws == hostRootSlash {
-		return cmdStr, argv
+func (a *Agent) assembleExecEnv(sess *sessionState, callerEnv map[string]string) ([]string, error) {
+	merged := make(map[string]string)
+	canonical := make(map[string]string) // upper -> actual key name (avoids PATH/Path duplicate on Windows)
+	setEnv := func(k, v string) {
+		upper := strings.ToUpper(k)
+		if runtime.GOOS == "windows" {
+			if prev, exists := canonical[upper]; exists && prev != k {
+				delete(merged, prev)
+			}
+			canonical[upper] = k
+		}
+		merged[k] = v
+	}
+	hasEnv := func(k string) (string, bool) {
+		if runtime.GOOS == "windows" {
+			if actual, ok := canonical[strings.ToUpper(k)]; ok {
+				return merged[actual], true
+			}
+			return "", false
+		}
+		v, ok := merged[k]
+		return v, ok
 	}
 
-	replaceRef := func(s string) string {
-		if s == ws {
-			return hostRootSlash
+	for _, key := range a.cfg.PassHostEnvKeys {
+		if val, ok := os.LookupEnv(key); ok {
+			setEnv(key, val)
 		}
-		if strings.HasPrefix(s, ws+"/") {
-			return hostRootSlash + strings.TrimPrefix(s, ws)
+	}
+
+	var sessHome, sessTmp string
+	if a.isolateSessionHome() && sess != nil {
+		var err error
+		sessHome, sessTmp, err = a.ensureSessionDirs(sess)
+		if err != nil {
+			return nil, protocol.ClassifyOSError(err)
 		}
-		// Replace boundary occurrences like " /workspace/" or '"/workspace/'
-		s = strings.ReplaceAll(s, ws+"/", hostRootSlash+"/")
-		if strings.HasSuffix(s, " "+ws) {
-			s = strings.TrimSuffix(s, ws) + hostRootSlash
+		setEnv("HOME", sessHome)
+		setEnv("TMPDIR", sessTmp)
+		setEnv("TEMP", sessTmp)
+		setEnv("TMP", sessTmp)
+		setEnv("XDG_CACHE_HOME", filepath.Join(sessHome, ".cache"))
+		setEnv("XDG_CONFIG_HOME", filepath.Join(sessHome, ".config"))
+		setEnv("XDG_DATA_HOME", filepath.Join(sessHome, ".local", "share"))
+		if runtime.GOOS == "windows" {
+			setEnv("USERPROFILE", sessHome)
+			setEnv("APPDATA", filepath.Join(sessHome, "AppData", "Roaming"))
+			setEnv("LOCALAPPDATA", filepath.Join(sessHome, "AppData", "Local"))
+			if vol := filepath.VolumeName(sessHome); vol != "" {
+				setEnv("HOMEDRIVE", vol)
+				setEnv("HOMEPATH", strings.TrimPrefix(sessHome, vol))
+			}
 		}
-		return s
+	}
+
+	translatedCaller := a.translateHostEnv(callerEnv)
+	for k, v := range a.cfg.Policy.FilterEnv(translatedCaller) {
+		setEnv(k, v)
+	}
+
+	if !a.cfg.AllowGlobalPkgInstall {
+		_, hasVenv := hasEnv("VIRTUAL_ENV")
+		pipTarget, hasPipTarget := hasEnv("PIP_TARGET")
+		targetInWorkspace := hasPipTarget && strings.HasPrefix(strings.ToLower(pipTarget), strings.ToLower(a.cfg.Mapper.HostRoot()))
+		if !hasVenv && !targetInWorkspace {
+			setEnv("PIP_REQUIRE_VIRTUALENV", "1")
+		}
+		if _, hasPipCache := hasEnv("PIP_CACHE_DIR"); !hasPipCache && sessHome != "" {
+			setEnv("PIP_CACHE_DIR", filepath.Join(sessHome, ".cache", "pip"))
+		}
+	}
+
+	for k, v := range a.cfg.FixedEnv {
+		setEnv(k, v)
+	}
+
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	return out, nil
+}
+
+func isWorkspaceBoundaryBefore(ch byte) bool {
+	switch ch {
+	case ' ', '\t', '\n', '\r', '"', '\'', '=', ':', ';', '(', '>', '<', ',', '|', '&':
+		return true
+	default:
+		return false
+	}
+}
+
+func isWorkspaceBoundaryAfter(ch byte) bool {
+	switch ch {
+	case '/', ' ', '\t', '\n', '\r', '"', '\'', '=', ':', ';', ')', '>', '<', ',', '|', '&':
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *Agent) translateArgToken(tok string, isExe bool) (string, error) {
+	ws := a.cfg.Mapper.WorkspacePrefix()
+	hostRoot := a.cfg.Mapper.HostRoot()
+
+	// Check KEY=VAL or --flag=VAL.
+	if eq := strings.IndexByte(tok, '='); eq > 0 && !strings.HasPrefix(tok, "=") {
+		lhs := tok[:eq+1]
+		rhs := tok[eq+1:]
+		trRHS, err := a.translateArgToken(rhs, false)
+		if err != nil {
+			return "", err
+		}
+		return lhs + trRHS, nil
+	}
+
+	// Check -I/workspace/... or -L/workspace/...
+	if (strings.HasPrefix(tok, "-I") || strings.HasPrefix(tok, "-L")) && len(tok) > 2 {
+		trVal, err := a.translateArgToken(tok[2:], false)
+		if err != nil {
+			return "", err
+		}
+		return tok[:2] + trVal, nil
+	}
+
+	// Check colon-separated path lists (e.g. /workspace/a:/workspace/b).
+	if strings.Contains(tok, ":") && strings.HasPrefix(tok, "/") {
+		segs := strings.Split(tok, ":")
+		changed := false
+		for i, seg := range segs {
+			trSeg, err := a.translateWorkspaceToken(seg)
+			if err != nil {
+				return "", err
+			}
+			if trSeg != seg {
+				changed = true
+			}
+			segs[i] = trSeg
+		}
+		if changed {
+			return strings.Join(segs, string(os.PathListSeparator)), nil
+		}
+	}
+
+	tr, err := a.translateWorkspaceToken(tok)
+	if err != nil {
+		return "", err
+	}
+
+	// Windows host: map /workspace/.venv/bin/<tool> -> <hostRoot>\.venv\Scripts\<tool>.exe if bin/<tool> doesn't exist.
+	if isExe && runtime.GOOS == "windows" && ws != "" && strings.HasPrefix(tok, ws+"/") {
+		if _, sErr := os.Stat(tr); sErr != nil {
+			rel := strings.TrimPrefix(tok, ws+"/")
+			if strings.HasPrefix(rel, ".venv/bin/") {
+				toolName := strings.TrimPrefix(rel, ".venv/bin/")
+				candidates := []string{
+					filepath.Join(hostRoot, ".venv", "Scripts", toolName+".exe"),
+					filepath.Join(hostRoot, ".venv", "Scripts", toolName+".cmd"),
+					filepath.Join(hostRoot, ".venv", "Scripts", toolName+".bat"),
+					filepath.Join(hostRoot, ".venv", "Scripts", toolName),
+				}
+				if toolName == "python3" {
+					candidates = append(candidates, filepath.Join(hostRoot, ".venv", "Scripts", "python.exe"))
+				}
+				for _, cand := range candidates {
+					if _, cErr := os.Stat(cand); cErr == nil {
+						return cand, nil
+					}
+				}
+			}
+		}
+	}
+	return tr, nil
+}
+
+func (a *Agent) translateGuestWorkspaceRefs(cmdStr string, argv []string) (string, []string, error) {
+	ws := a.cfg.Mapper.WorkspacePrefix()
+	hostRootSlash := filepath.ToSlash(a.cfg.Mapper.HostRoot())
+	if ws == "" || ws == "/" {
+		return cmdStr, argv, nil
 	}
 
 	var outArgv []string
 	if len(argv) > 0 {
 		outArgv = make([]string, len(argv))
-		for i, a := range argv {
-			outArgv[i] = replaceRef(a)
+		for i, arg := range argv {
+			tr, err := a.translateArgToken(arg, i == 0)
+			if err != nil {
+				return "", nil, err
+			}
+			outArgv[i] = tr
 		}
 	}
-	return replaceRef(cmdStr), outArgv
+
+	if ws == hostRootSlash || cmdStr == "" {
+		return cmdStr, outArgv, nil
+	}
+
+	var b strings.Builder
+	b.Grow(len(cmdStr))
+	for i := 0; i < len(cmdStr); {
+		if strings.HasPrefix(cmdStr[i:], ws) {
+			beforeOK := i == 0 || isWorkspaceBoundaryBefore(cmdStr[i-1])
+			afterIdx := i + len(ws)
+			afterOK := afterIdx == len(cmdStr) || isWorkspaceBoundaryAfter(cmdStr[afterIdx])
+			if beforeOK && afterOK {
+				b.WriteString(hostRootSlash)
+				i = afterIdx
+				continue
+			}
+		}
+		b.WriteByte(cmdStr[i])
+		i++
+	}
+	return b.String(), outArgv, nil
 }
 
 type namedStream struct {
@@ -130,8 +405,16 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 	} else {
 		rewrittenCmd = a.cfg.Mapper.SanitizeHostPaths(rewrittenCmd)
 	}
-	execCmdStr, execArgv := a.translateGuestWorkspaceRefs(rewrittenCmd, sanitizedArgv)
-	execEnv := a.assembleExecEnv(req.Env)
+	execCmdStr, execArgv, tErr := a.translateGuestWorkspaceRefs(rewrittenCmd, sanitizedArgv)
+	if tErr != nil {
+		a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, tErr, time.Since(start))
+		return nil, tErr
+	}
+	execEnv, envErr := a.assembleExecEnv(sess, req.Env)
+	if envErr != nil {
+		a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, envErr, time.Since(start))
+		return nil, envErr
+	}
 
 	execID := a.nextExec()
 	mp := &managedProc{
@@ -144,8 +427,9 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		doneCh:    make(chan struct{}),
 	}
 	var (
-		streams []namedStream
-		wait    func() (*os.ProcessState, error)
+		streams    []namedStream
+		readCloser []io.Closer
+		wait       func() (*os.ProcessState, error)
 	)
 
 	if req.PTY != nil {
@@ -163,35 +447,58 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 			// Fall back to plain pipes; the response reports pty=false.
 		default:
 			a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, pErr, time.Since(start))
-			return nil, protocol.ClassifyOSError(pErr)
+			return nil, protocol.AsRPCError(pErr)
 		}
 	}
 
 	if mp.process == nil {
 		cmd := buildShellCommand(req.Shell, execCmdStr, execArgv)
+		if cmd.Err != nil {
+			a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, cmd.Err, time.Since(start))
+			return nil, protocol.AsRPCError(cmd.Err)
+		}
 		cmd.Dir = hostCwd
 		cmd.Env = execEnv
 		prepareGuardedStart(cmd)
 
-		stdoutPipe, err := cmd.StdoutPipe()
+		outR, outW, err := os.Pipe()
 		if err != nil {
 			return nil, protocol.ClassifyOSError(err)
 		}
-		stderrPipe, err := cmd.StderrPipe()
+		errR, errW, err := os.Pipe()
 		if err != nil {
+			_ = outR.Close()
+			_ = outW.Close()
 			return nil, protocol.ClassifyOSError(err)
 		}
+		cmd.Stdout = outW
+		cmd.Stderr = errW
 		stdinPipe, err := cmd.StdinPipe()
 		if err != nil {
+			_ = outR.Close()
+			_ = outW.Close()
+			_ = errR.Close()
+			_ = errW.Close()
 			return nil, protocol.ClassifyOSError(err)
 		}
 
 		if err := cmd.Start(); err != nil {
+			_ = outR.Close()
+			_ = outW.Close()
+			_ = errR.Close()
+			_ = errW.Close()
 			a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, err, time.Since(start))
 			return nil, protocol.ClassifyOSError(err)
 		}
+		// Close child write-ends in parent immediately so pipe EOF coincides with child exit,
+		// while keeping read-ends independent of cmd.Wait() so wait() can precede bounded drain.
+		_ = outW.Close()
+		_ = errW.Close()
+
 		guard, gErr := attachProcessGuard(cmd.Process)
 		if gErr != nil {
+			_ = outR.Close()
+			_ = errR.Close()
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, gErr, time.Since(start))
@@ -204,12 +511,24 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 			err := cmd.Wait()
 			return cmd.ProcessState, err
 		}
-		streams = []namedStream{{name: "stdout", r: stdoutPipe}, {name: "stderr", r: stderrPipe}}
+		streams = []namedStream{{name: "stdout", r: outR}, {name: "stderr", r: errR}}
+		readCloser = []io.Closer{outR, errR}
 	}
 	mp.pid = mp.process.Pid
 	mp.startedAtNs = time.Now().UnixNano()
 
 	sess.mu.Lock()
+	if len(sess.procsByIdem) > 1024 {
+		cutoff := time.Now().Add(-10 * time.Minute)
+		for k, v := range sess.procsByIdem {
+			v.mu.Lock()
+			doneOld := !v.running && !v.completedAt.IsZero() && v.completedAt.Before(cutoff)
+			v.mu.Unlock()
+			if doneOld {
+				delete(sess.procsByIdem, k)
+			}
+		}
+	}
 	sess.procs[execID] = mp
 	if env.IdempotencyKey != "" {
 		sess.procsByIdem[env.IdempotencyKey] = mp
@@ -259,10 +578,24 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 				}
 			}
 		} else {
-			for range streams {
-				<-streamDone
-			}
+			// Wait for the root process first, then allow a bounded drain so a daemonized grandchild
+			// holding an inherited stdout/stderr fd cannot hang exec.complete indefinitely.
 			state, waitErr = wait()
+			const nonPTYDrainGrace = 500 * time.Millisecond
+			timer := time.NewTimer(nonPTYDrainGrace)
+			remaining := len(streams)
+			for remaining > 0 {
+				select {
+				case <-streamDone:
+					remaining--
+				case <-timer.C:
+					remaining = 0
+				}
+			}
+			timer.Stop()
+			for _, rc := range readCloser {
+				_ = rc.Close()
+			}
 			mp.guard.release()
 		}
 
@@ -282,6 +615,7 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		mp.running = false
 		mp.exitCode = code
 		mp.exitErr = errStr
+		mp.completedAt = time.Now()
 		mp.mu.Unlock()
 		close(mp.doneCh)
 

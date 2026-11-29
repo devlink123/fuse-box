@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::base64_bytes;
 use crate::serde_util::{is_false, is_zero_i32, is_zero_i64, is_zero_u16, null_default};
-use crate::{Capabilities, HostMetrics, PtyOptions};
+use crate::{Capabilities, ExecVenueConfig, HostMetrics, PtyOptions};
 
 pub const OP_SYS_SNAPSHOT: &str = "sys_snapshot";
 pub const OP_KILL_VPID: &str = "kill_vpid";
@@ -25,6 +25,7 @@ pub const OP_EXEC_RUN: &str = "exec_run";
 pub const OP_EXEC_RESIZE: &str = "exec_resize";
 pub const OP_AUDIT_REPORT: &str = "audit_report";
 pub const OP_VPROC_READ: &str = "vproc_read";
+pub const OP_SET_VENUE_CONFIG: &str = "set_venue_config";
 pub const OP_STDIN: &str = "stdin";
 pub const OP_RESIZE: &str = "resize";
 pub const OP_SIGNAL: &str = "signal";
@@ -100,6 +101,8 @@ pub struct ControlRequest {
     pub duration_ms: i64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub errno: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub venue_config: Option<ExecVenueConfig>,
 }
 
 impl ControlRequest {
@@ -160,6 +163,8 @@ pub struct SysSnapshotResult {
     pub host_metrics: HostMetrics,
     #[serde(deserialize_with = "null_default")]
     pub processes: Vec<PidEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub venue_config: Option<ExecVenueConfig>,
 }
 
 /// Virtual PID table row (Go `pidmap.Entry`).

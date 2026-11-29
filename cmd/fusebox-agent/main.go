@@ -5,6 +5,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -29,7 +30,12 @@ func main() {
 	listen := fs.String("listen", "127.0.0.1:8765", "Address to listen on (bind tunnel/Tailscale IP only)")
 	root := fs.String("root", ".", "Host project root directory mapped to /workspace")
 	token := fs.String("token", os.Getenv("FUSEBOX_TOKEN"), "Shared tunnel Bearer authentication token")
+	allowInsecureNoToken := fs.Bool("allow-insecure-no-token", false, "Allow running without --token / FUSEBOX_TOKEN (unsafe; local debugging only)")
 	policyFile := fs.String("policy", "", "Optional YAML policy configuration file")
+	strictPolicy := fs.Bool("strict-policy", false, "Require every pushed-down command to match allowed_templates and block inline eval")
+	allowAllLocalPorts := fs.Bool("allow-all-local-ports", false, "Allow forwarding to any localhost TCP port instead of policy allowed_ports")
+	disableSessionHome := fs.Bool("disable-session-home-isolation", false, "Do not isolate pushed-down HOME/USERPROFILE/TMP per session")
+	disablePkgGuard := fs.Bool("disable-pkg-guard", false, "Allow pip --user and global npm/pnpm/yarn/bun installs during task phase")
 	auditDB := fs.String("audit-db", "", "Optional SQLite file path for real-time operation audit log")
 	winSem := fs.Bool("windows-semantics", false, "Force Windows NTFS path/case/reserved-name rules even on POSIX hosts")
 	readOnly := fs.Bool("read-only", false, "Serve workspace in read-only mode")
@@ -47,6 +53,10 @@ func main() {
 	fs.StringVar(&af.WebhookSecret, "approval-webhook-secret", "", "HMAC-SHA256 secret for the X-Fusebox-Signature header (env FUSEBOX_APPROVAL_WEBHOOK_SECRET)")
 	fs.StringVar(&af.Command, "approval-command", "", "Custom approval helper executable (JSON on stdin + FUSEBOX_APPROVAL_* env; exit 0 = approve); never run via a shell")
 	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*token) == "" && !*allowInsecureNoToken {
+		log.Fatalf("refusing to start without --token / FUSEBOX_TOKEN (pass --allow-insecure-no-token only for local debugging)")
+	}
 
 	pmCfg := pathmap.DefaultHostConfig(*root)
 	if *winSem {
@@ -67,6 +77,21 @@ func main() {
 			log.Fatalf("load policy %s: %v", *policyFile, lErr)
 		}
 		polCfg = loaded
+	}
+	if *strictPolicy {
+		polCfg.StrictTemplates = true
+	}
+	if *allowAllLocalPorts {
+		polCfg.AllowAllLocalPorts = true
+	}
+	if *disablePkgGuard {
+		polCfg.ExecVenue.AllowGlobalPkgInstall = true
+	}
+	isolateHome := !*disableSessionHome
+	if polCfg.ExecVenue.IsolateSessionHome != nil && !*disableSessionHome {
+		isolateHome = *polCfg.ExecVenue.IsolateSessionHome
+	} else {
+		polCfg.ExecVenue.IsolateSessionHome = &isolateHome
 	}
 	if polCfg.HostRoot == "" {
 		polCfg.HostRoot = mapper.HostRoot()
@@ -93,15 +118,19 @@ func main() {
 	}
 
 	ag, err := agent.New(agent.Config{
-		ListenAddr:        *listen,
-		AuthToken:         *token,
-		Mapper:            mapper,
-		Policy:            polEngine,
-		Auditor:           auditor,
-		FilterSystemFiles: *filterSys,
-		EnableWatcher:     true,
-		SimulatedRTT:      *simRTT,
-		AuditReads:        auditReads,
+		ListenAddr:            *listen,
+		AuthToken:             *token,
+		AllowInsecureNoToken:  *allowInsecureNoToken,
+		Mapper:                mapper,
+		Policy:                polEngine,
+		Auditor:               auditor,
+		FilterSystemFiles:     *filterSys,
+		IsolateSessionHome:    &isolateHome,
+		AllowGlobalPkgInstall: polCfg.ExecVenue.AllowGlobalPkgInstall,
+		ExecVenue:             &polCfg.ExecVenue,
+		EnableWatcher:         true,
+		SimulatedRTT:          *simRTT,
+		AuditReads:            auditReads,
 	})
 	if err != nil {
 		log.Fatalf("agent init failed: %v", err)

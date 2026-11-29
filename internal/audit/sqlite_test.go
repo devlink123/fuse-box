@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -104,6 +106,8 @@ func TestAgentAuditNormalizesLiteralHostRootInCommandColumn(t *testing.T) {
 	}
 
 	polCfg := policy.DefaultConfig()
+	blockInline := true
+	polCfg.BlockInlineEval = &blockInline
 	polCfg.HostRoot = mapper.HostRoot()
 	polCfg.WorkspacePrefix = mapper.WorkspacePrefix()
 	polCfg.CaseInsensitivePaths = true
@@ -346,5 +350,208 @@ func TestAgentAuditReportNotification(t *testing.T) {
 	}
 	if !saw {
 		t.Fatalf("expected sys.virtual_cmd audit row, got: %+v", rows)
+	}
+}
+
+func TestLiveAgentServeExecLinkAndAudit(t *testing.T) {
+	hostRoot := filepath.Join(t.TempDir(), "HostSecretWsRoot")
+	if err := os.MkdirAll(hostRoot, 0755); err != nil {
+		t.Fatal(err)
+	}
+	mapper, err := pathmap.NewMapper(pathmap.DefaultHostConfig(hostRoot))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := policy.NewEngine(policy.DefaultConfig(), nil)
+	dbPath := filepath.Join(t.TempDir(), "live-agent.db")
+	logger, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logger.Close()
+
+	baseSessDir := filepath.Join(t.TempDir(), "agent-sess")
+	ag, err := agent.New(agent.Config{
+		ListenAddr:         "127.0.0.1:0",
+		AuthToken:          "live-win-tok",
+		Mapper:             mapper,
+		Policy:             pol,
+		Auditor:            logger,
+		SessionHomeBaseDir: baseSessDir,
+		ExecVenue: &protocol.ExecVenueConfig{
+			DefaultPhase: "task",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := ag.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	var (
+		mu      sync.Mutex
+		outputs = make(map[string]string)
+		exits   = make(map[string]chan protocol.ExecExitNotification)
+	)
+	registerExec := func(id string) chan protocol.ExecExitNotification {
+		mu.Lock()
+		defer mu.Unlock()
+		ch := exits[id]
+		if ch == nil {
+			ch = make(chan protocol.ExecExitNotification, 1)
+			exits[id] = ch
+		}
+		return ch
+	}
+
+	client := transport.NewClient(transport.ClientConfig{
+		URL:       "ws://" + addr + protocol.TunnelPath,
+		AuthToken: "live-win-tok",
+		NotificationHandler: func(env *protocol.Envelope) {
+			switch env.Method {
+			case protocol.MethodExecOutput:
+				var out protocol.ExecOutputNotification
+				if json.Unmarshal(env.Params, &out) == nil {
+					mu.Lock()
+					outputs[out.ExecID] += string(out.Data)
+					mu.Unlock()
+				}
+			case protocol.MethodExecExit:
+				var ex protocol.ExecExitNotification
+				if json.Unmarshal(env.Params, &ex) == nil {
+					mu.Lock()
+					ch := exits[ex.ExecID]
+					if ch == nil {
+						ch = make(chan protocol.ExecExitNotification, 1)
+						exits[ex.ExecID] = ch
+					}
+					mu.Unlock()
+					ch <- ex
+				}
+			}
+		},
+	})
+	if err := client.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	const sessID = "live-sess-1"
+	var openResp protocol.SessionOpenResponse
+	if err := client.Call(context.Background(), sessID, "", protocol.MethodSessionOpen, protocol.SessionOpenRequest{
+		SessionID:      sessID,
+		WorkspaceMount: "/workspace",
+	}, &openResp); err != nil {
+		t.Fatalf("session.open: %v", err)
+	}
+	if openResp.Capabilities.ExecVenue == nil || openResp.Capabilities.ExecVenue.DefaultPhase != "task" {
+		t.Fatalf("expected Capabilities.ExecVenue, got %+v", openResp.Capabilities.ExecVenue)
+	}
+
+	// FS create + write_at + flush + close + link + stat
+	var cResp protocol.CreateResponse
+	if err := client.Call(context.Background(), sessID, "", protocol.MethodFSCreate, protocol.CreateRequest{
+		Path: "/src.txt",
+		Mode: 0644,
+		Excl: true,
+	}, &cResp); err != nil {
+		t.Fatalf("fs.create: %v", err)
+	}
+	var wResp protocol.WriteAtResponse
+	if err := client.Call(context.Background(), sessID, "", protocol.MethodFSWriteAt, protocol.WriteAtRequest{
+		HandleID: cResp.HandleID,
+		Offset:   0,
+		Data:     []byte("LIVE_LINK_DATA"),
+	}, &wResp); err != nil || wResp.Written != len("LIVE_LINK_DATA") {
+		t.Fatalf("fs.write_at: err=%v resp=%+v", err, wResp)
+	}
+	if err := client.Call(context.Background(), sessID, "", protocol.MethodFSFlush, protocol.HandleRequest{HandleID: cResp.HandleID}, &struct{}{}); err != nil {
+		t.Fatalf("fs.flush: %v", err)
+	}
+	if err := client.Call(context.Background(), sessID, "", protocol.MethodFSClose, protocol.HandleRequest{HandleID: cResp.HandleID}, &struct{}{}); err != nil {
+		t.Fatalf("fs.close: %v", err)
+	}
+	var lAttr protocol.FileAttr
+	if err := client.Call(context.Background(), sessID, "", protocol.MethodFSLink, protocol.LinkRequest{
+		OldPath: "/src.txt",
+		NewPath: "/hardlink.txt",
+	}, &lAttr); err != nil {
+		t.Fatalf("fs.link: %v", err)
+	}
+	var stAttr protocol.FileAttr
+	if err := client.Call(context.Background(), sessID, "", protocol.MethodFSStat, protocol.StatRequest{
+		Path: "/hardlink.txt",
+	}, &stAttr); err != nil || stAttr.Size != int64(len("LIVE_LINK_DATA")) {
+		t.Fatalf("fs.stat hardlink: err=%v attr=%+v", err, stAttr)
+	}
+
+	// Exec with shell="none" validating isolated HOME/USERPROFILE/TMP and PIP_REQUIRE_VIRTUALENV.
+	runExec := func(req protocol.ExecStartRequest) (int, string) {
+		var sResp protocol.ExecStartResponse
+		if err := client.Call(context.Background(), sessID, "", protocol.MethodExecStart, req, &sResp); err != nil {
+			t.Fatalf("exec.start %+v: %v", req, err)
+		}
+		ch := registerExec(sResp.ExecID)
+		select {
+		case ex := <-ch:
+			mu.Lock()
+			out := outputs[sResp.ExecID]
+			mu.Unlock()
+			return ex.ExitCode, out
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for exec %s", sResp.ExecID)
+			return -1, ""
+		}
+	}
+
+	wantSessHome := filepath.Join(baseSessDir, sessID, "home")
+	if runtime.GOOS == "windows" {
+		rc, out := runExec(protocol.ExecStartRequest{
+			Command: "cmd /c echo %USERPROFILE% %TMP% %PIP_REQUIRE_VIRTUALENV%",
+			Argv:    []string{"cmd", "/c", "echo", "%USERPROFILE%", "%TMP%", "%PIP_REQUIRE_VIRTUALENV%"},
+			Cwd:     "/",
+			Shell:   "none",
+		})
+		fields := strings.Fields(out)
+		if rc != 0 || len(fields) != 3 || !strings.EqualFold(fields[0], wantSessHome) || !strings.EqualFold(fields[1], filepath.Join(baseSessDir, sessID, "tmp")) || fields[2] != "1" {
+			t.Fatalf("windows shell=none isolated env mismatch rc=%d out=%q wantHome=%q", rc, out, wantSessHome)
+		}
+		if hostProfile := os.Getenv("USERPROFILE"); hostProfile != "" && strings.EqualFold(fields[0], hostProfile) {
+			t.Fatalf("real host USERPROFILE leaked into isolated exec env: %q", out)
+		}
+
+		rcPw, outPw := runExec(protocol.ExecStartRequest{
+			Command: "Write-Output $env:USERPROFILE",
+			Cwd:     "/",
+			Shell:   "pwsh",
+		})
+		if rcPw != 0 || !strings.Contains(outPw, wantSessHome) {
+			t.Fatalf("windows shell=pwsh mismatch rc=%d out=%q wantHome=%q", rcPw, outPw, wantSessHome)
+		}
+	} else {
+		rc, out := runExec(protocol.ExecStartRequest{
+			Command: "sh -c 'printf \"%s|%s\" \"$HOME\" \"$PIP_REQUIRE_VIRTUALENV\"'",
+			Argv:    []string{"sh", "-c", `printf "%s|%s" "$HOME" "$PIP_REQUIRE_VIRTUALENV"`},
+			Cwd:     "/",
+			Shell:   "none",
+		})
+		if rc != 0 || !strings.Contains(out, wantSessHome+"|1") {
+			t.Fatalf("posix shell=none isolated env mismatch rc=%d out=%q", rc, out)
+		}
+	}
+
+	// Verify audit rows have zero hostRoot leak.
+	rows, err := logger.QueryRecent(sessID, 30)
+	if err != nil || len(rows) < 4 {
+		t.Fatalf("QueryRecent: err=%v len=%d", err, len(rows))
+	}
+	for _, r := range rows {
+		joined := strings.ToLower(r.Path + " " + r.Command + " " + r.Error + " " + r.Detail)
+		if strings.Contains(joined, "hostsecretwsroot") {
+			t.Fatalf("host root leaked into audit row: %+v", r)
+		}
 	}
 }

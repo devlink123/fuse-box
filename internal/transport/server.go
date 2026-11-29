@@ -13,15 +13,22 @@ import (
 	"github.com/gorilla/websocket"
 )
 
+const (
+	defaultMaxMessageBytes = 16 * 1024 * 1024
+	defaultMaxConnections  = 64
+)
+
 type ServerConfig struct {
-	ListenAddr   string
-	AuthToken    string
-	TLSConfig    *tls.Config
-	TLSCertFile  string
-	TLSKeyFile   string
-	SimulatedRTT time.Duration
-	MaxInFlight  int
-	OnPeer       func(peer *Peer, req *http.Request)
+	ListenAddr      string
+	AuthToken       string
+	TLSConfig       *tls.Config
+	TLSCertFile     string
+	TLSKeyFile      string
+	SimulatedRTT    time.Duration
+	MaxInFlight     int
+	MaxMessageBytes int64
+	MaxConnections  int
+	OnPeer          func(peer *Peer, req *http.Request)
 }
 
 // Server accepts authenticated multiplexed WebSocket tunnel connections on the user's PC.
@@ -31,11 +38,18 @@ type Server struct {
 	httpSrv  *http.Server
 	ln       net.Listener
 
-	mu    sync.Mutex
-	peers map[*Peer]struct{}
+	mu     sync.Mutex
+	closed bool
+	peers  map[*Peer]struct{}
 }
 
 func NewServer(cfg ServerConfig) *Server {
+	if cfg.MaxMessageBytes <= 0 {
+		cfg.MaxMessageBytes = defaultMaxMessageBytes
+	}
+	if cfg.MaxConnections <= 0 {
+		cfg.MaxConnections = defaultMaxConnections
+	}
 	s := &Server{
 		cfg:   cfg,
 		peers: make(map[*Peer]struct{}),
@@ -103,6 +117,7 @@ func (s *Server) Addr() string {
 
 func (s *Server) Close() error {
 	s.mu.Lock()
+	s.closed = true
 	peers := make([]*Peer, 0, len(s.peers))
 	for p := range s.peers {
 		peers = append(peers, p)
@@ -137,9 +152,20 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	s.mu.Lock()
+	closed := s.closed
+	tooMany := len(s.peers) >= s.cfg.MaxConnections
+	s.mu.Unlock()
+	if closed || tooMany {
+		http.Error(w, "tunnel server unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
+	}
+	if s.cfg.MaxMessageBytes > 0 {
+		conn.SetReadLimit(s.cfg.MaxMessageBytes)
 	}
 
 	var peer *Peer
@@ -155,6 +181,11 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	})
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = peer.Close()
+		return
+	}
 	s.peers[peer] = struct{}{}
 	s.mu.Unlock()
 
