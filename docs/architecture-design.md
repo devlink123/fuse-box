@@ -141,7 +141,8 @@ When `fusebox-agent` runs on Windows (or with `--windows-semantics` enabled in t
 
 All three drivers implement `sandbox.Driver` (`internal/sandbox/driver.go`). For a detailed driver trade-off matrix (`kiri` / `docker` / `podman` / `namespace` / `firecracker`) and a command-by-command execution comparison against `cc-desk-tunnel`, see [`docs/comparison.md`](comparison.md).
 
-1. **`namespace` Driver (`internal/sandbox/namespace_linux.go`)**:
+1. **`namespace` Driver (`internal/sandbox/namespace_linux.go` — primarily for automated testing / CI / containerless fallback)**:
+   - Intended for fast zero-image CI and local automated isolation testing rather than daily production runs (use `kiri`, `docker`, `podman`, or `firecracker` for real agent workloads).
    - Spawns a persistent per-session namespace holder daemon (`CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWCGROUP`) that brings loopback `lo` up (`SIOCSIFFLAGS`) inside an isolated network namespace with **zero external interfaces** (host `127.0.0.1` ports and internet egress fail with `ECONNREFUSED` / `ENETUNREACH`).
    - Supports `SandboxNetListener.ListenTCP`: binds forwarded ports (`--forward`) **inside** the sandbox's `netns` and passes the listening `net.Listener` file descriptor back to the outside orchestrator over `SCM_RIGHTS` so forwarded ports are reachable inside the sandbox without exposing them on the cloud host.
    - Each `Exec` enters the session `userns` + `netns` and creates fresh `CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWCGROUP` namespaces, pivots root (`pivot_root`) onto a read-only system view with per-session writable `/tmp` and `/home/sandbox`, bind-mounts `/workspace`, synthetic `/proc` files (`cpuinfo`, `meminfo`, `uptime`, `loadavg`), optional `--bind` (`ExtraBinds`, read-only when `:ro`) toolchains, and a read-only control-socket directory, sets `PR_SET_NO_NEW_PRIVS`, and installs a BPF `seccomp` filter blocking:

@@ -20,7 +20,10 @@
 - `/home/sandbox`（每会话独立可写）：会话私有家目录，通过 `--claude-dir` 按白名单单次同步配置（自动剔除 `CLAUDE_CODE_USE_POWERSHELL_TOOL` 等 Windows 专属项，排除 `.credentials.json`/`sessions/`）。
 - 虚拟 `/proc/{cpuinfo,meminfo,uptime,loadavg}`：将用户 PC 的 `HostMetrics` 映射进沙箱。
 
-### 1.2 驱动默认探测顺序
+### 1.2 驱动定位与默认探测顺序
+
+- **实际日常/生产部署**：优先使用 **OCI 容器驱动（`kiri`、`docker`、`podman`）** 或 **`firecracker`**；它们具备独立的镜像文件系统、cgroups 资源硬配额以及灵活的网络模式（如 `--oci-network bridge` 连接外部 AI API，或后续配合白名单代理使用 `--oci-network none`）。
+- **`namespace` 驱动定位**：**主要用于无容器引擎环境下的自动化测试、CI 与本地离线回归**（零镜像依赖、强制 `CLONE_NEWNET` 零外网便于验证隔离与 `SCM_RIGHTS` 端口转发）；不作为日常连接外部 AI API 的首选运行时。
 
 `fusebox-sandbox` 的 `--driver` 默认值为 `auto`（[orchestrator.go](../internal/sandbox/orchestrator.go) 的 `SelectDriverWithSocket`），按以下优先级自动探测：
 
@@ -34,6 +37,7 @@ kiri -> docker -> podman -> namespace
 
 | 维度 | `kiri`（[oci.go](../internal/sandbox/oci.go)） | `docker`（[oci.go](../internal/sandbox/oci.go)） | `podman`（[oci.go](../internal/sandbox/oci.go)） | `namespace`（[namespace_linux.go](../internal/sandbox/namespace_linux.go)） | `firecracker`（[firecracker.go](../internal/sandbox/firecracker.go)） |
 |---|---|---|---|---|---|
+| **定位** | 日常/生产推荐（强隔离容器） | 日常/生产推荐（已有 Docker 零成本复用） | 日常/生产推荐（rootless OCI） | **主要用于自动化测试 / CI / 无容器引擎回退** | 高安全生产（独立内核微虚拟机） |
 | **隔离载体与内核边界** | OCI 容器接口 + Kiri 运行时隔离（偏向微虚拟机/强容器边界） | 标准 Linux 容器（namespace + cgroups + seccomp，**共享宿主机内核**） | 无守护进程/rootless OCI 容器（**共享宿主机内核**） | 无容器引擎依赖；`fusebox-sandbox` 自举会话级 `ns-daemon` + `pivot_root` + BPF seccomp（**共享宿主机内核**） | KVM 硬件虚拟化微虚拟机（独立 Linux guest 内核，经 `jailer` 启动，零 NIC） |
 | **启动与执行机制** | `kiri run -d`（或连接 `~/.kiri/run/docker.sock`）起常驻容器，每次任务 `kiri exec` 进入 | `docker run -d` 起常驻容器，每次任务 `docker exec` 进入 | `podman run -d` 起常驻容器，每次任务 `podman exec` 进入 | 会话内常驻 `CLONE_NEWNET \| CLONE_NEWCGROUP`（非 root 加 `CLONE_NEWUSER`）守护进程；每次 `Exec` 建 `mnt/pid/uts/ipc` 命名空间，只读 bind `/usr /bin /lib /etc`，`pivot_root` 后 `exec` | `jailer` 隔离启动 `firecracker`（只读 `rootfs.ext4` + 临时可写 `scratch.ext4`）；宿主机与 guest 仅经 `AF_VSOCK`（5000 exec / 5001 ctrl / 5002 tunnel）及可选 `virtiofsd` 通信 |
 | **默认 `--userns`** | `--userns host`（Kiri 0.2.2 拒绝 `private`/`keep-id`） | **默认省略 `--userns`**（标准 Docker Engine 拒绝 `--userns private`；若宿主机配置了 `userns-remap` 仍自动生效） | `--userns keep-id`（保持宿主机 UID 映射） | 非 root 时自动启用 `CLONE_NEWUSER` 映射当前 UID | 独立 VM 内核，无宿主 userns 问题 |

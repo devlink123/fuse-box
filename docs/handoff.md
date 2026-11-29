@@ -140,9 +140,9 @@ The following candidate enhancements address remaining cross-network, container-
   2. **Multi-Device / Multi-Session Reverse Relay** (optional next step): single public TLS port on VPS accepting persistent outbound connections keyed by `device_id`/`workspace_id`, with offline reconnect grace hold on PC sleep/wake so active cloud agent sessions survive brief disconnects.
 
 ### 5.2 Driver, Cross-OS & Runtime Limitations to Address
-1. **OCI (`kiri`/`docker`/`podman`) `--forward` under `--oci-network none`**:
-   - Currently only `NamespaceDriver` implements `SandboxNetListener` (`SCM_RIGHTS` FD injection into `CLONE_NEWNET`).
-   - *Design*: reuse the already-mounted `/opt/fusebox/run` Unix socket directory to expose an allowlisted TCP/HTTP-proxy forwarder (paired with a tiny read-only in-container helper in `/opt/fusebox/shims`), enabling `--forward` and allowlisted model API egress inside `--oci-network none` containers without extra Linux capabilities or raw internet access.
+1. **OCI (`kiri`/`docker`/`podman`) `--forward` & Built-in Allowlisted AI API Proxy under `--oci-network none`**:
+   - Production/daily usage targets `kiri`, `docker`, and `podman` (`namespace` is primarily for automated testing/CI with fixed `CLONE_NEWNET` no-egress isolation). Currently only `NamespaceDriver` implements `SandboxNetListener` (`SCM_RIGHTS` FD injection into `CLONE_NEWNET`).
+   - *Design*: reuse the already-mounted `/opt/fusebox/run` Unix socket directory to expose an allowlisted TCP/HTTP-proxy forwarder (paired with a tiny read-only in-container helper in `/opt/fusebox/shims`), plus an optional built-in sandbox-external AI API allowlist proxy (which can inject API keys outside the sandbox), enabling `--forward` and AI API access inside `--oci-network none` Kiri/Docker containers without extra Linux capabilities or unrestricted internet egress.
 2. **Cross-OS Shell & Virtualenv Friction (Linux Sandbox -> Windows `fusebox-agent.exe`)**:
    - Auto-translate common `source .venv/bin/activate && <cmd>` / `. .venv/bin/activate && <cmd>` patterns into `VIRTUAL_ENV=/workspace/.venv` + host `.venv\Scripts` (Windows) / `.venv/bin` (POSIX) `PATH` prepend so direct `shell="none"` execution works even without Git Bash.
    - Stage a secret-free, read-only `/opt/fusebox/run/session-info.json` (exposing `host_os`, `supported_shells`, `large_file_guard_bytes`, `allowed_ports`, `phase`) so shims and prompt generators adapt automatically.

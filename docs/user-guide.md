@@ -231,7 +231,7 @@ Approval prompts are scrubbed first: host paths are normalized to `/workspace` a
 
 | Flag | Default | Description |
 |---|---|---|
-| `--driver` | `auto` | Sandbox backend: `auto` (probes `kiri -> docker -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
+| `--driver` | `auto` | Sandbox backend: `auto` (probes `kiri -> docker -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. **Production / daily use targets `kiri`, `docker`, `podman`, or `firecracker`**; `namespace` is primarily intended for automated testing, CI, and containerless fallback (fixed `CLONE_NEWNET` without external internet egress). See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
 | `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). |
 | `--token` | `$FUSEBOX_TOKEN` | Tunnel Bearer authentication token. |
 | `--session` | auto `sess-<uuid>` | Explicit session ID (useful for deterministic log correlation). |
