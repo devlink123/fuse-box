@@ -1,6 +1,6 @@
 # Fuse-Box guest components in Rust
 
-Drop-in Rust (`fuser` + `tokio`) builds of the two guest-side binaries:
+Drop-in Rust (`fuser` + `tokio`) builds of the two guest-side binaries. The workspace is MIT-licensed; see the repository [LICENSE](../LICENSE).
 
 | Binary | Replaces | Role |
 | --- | --- | --- |

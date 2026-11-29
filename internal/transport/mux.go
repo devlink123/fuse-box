@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/gorilla/websocket"
 )
@@ -117,6 +119,23 @@ func (p *Peer) CloseError() error {
 func (p *Peer) Close() error {
 	p.shutdown(errors.New("connection closed"))
 	return nil
+}
+
+// RemoteAddr returns the peer's network address, or nil if the connection is gone.
+func (p *Peer) RemoteAddr() net.Addr {
+	if p == nil || p.conn == nil {
+		return nil
+	}
+	return p.conn.RemoteAddr()
+}
+
+// RemoteIP parses the peer RemoteAddr into an IP (ignoring X-Forwarded-For).
+func (p *Peer) RemoteIP() net.IP {
+	addr := p.RemoteAddr()
+	if addr == nil {
+		return nil
+	}
+	return policy.IPFromRemoteAddr(addr.String())
 }
 
 func (p *Peer) shutdown(err error) {

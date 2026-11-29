@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"runtime"
 	"strings"
@@ -261,8 +262,14 @@ func TestPolicyHardeningWrappersPkgGuardPortsAndScrubbedHooks(t *testing.T) {
 	}
 
 	nonStrict := NewEngine(def, nil)
-	if nonStrict.IsPortAllowed("127.0.0.1", 5173) {
-		t.Fatalf("expected port 5173 denied when AllowedPorts is empty and AllowAllLocalPorts=false")
+	if def.AllowLANSources == nil || !*def.AllowLANSources {
+		t.Fatalf("expected AllowLANSources to default to true")
+	}
+	if !nonStrict.IsPortAllowed("127.0.0.1", 5173) {
+		t.Fatalf("expected port 5173 allowed for LAN/loopback when AllowedPorts is empty")
+	}
+	if nonStrict.IsPortAllowedFrom("127.0.0.1", 5173, net.ParseIP("8.8.8.8")) {
+		t.Fatalf("expected public-internet source to be denied even for localhost ports")
 	}
 	// Non-strict allows workspace python3 -c / node -e by default.
 	if _, err := nonStrict.CheckExec(context.Background(), "s1", "python3 -c 'print(1)'", nil, "/"); err != nil {

@@ -132,7 +132,11 @@ func (a *Agent) handleNetOpen(ctx context.Context, sess *sessionState, env *prot
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	if !a.cfg.Policy.IsPortAllowed(host, req.Port) {
+	var src net.IP
+	if sess.peer != nil {
+		src = sess.peer.RemoteIP()
+	}
+	if !a.cfg.Policy.IsPortAllowedFrom(host, req.Port, src) {
 		err := protocol.NewErrnoError(protocol.ErrnoACCES, fmt.Sprintf("TCP target %s:%d denied by policy", host, req.Port))
 		a.recordAudit(sess.id, "net", "net.open", fmt.Sprintf("%s:%d", host, req.Port), "", err, 0)
 		return nil, err

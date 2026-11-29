@@ -25,13 +25,13 @@
 - **实际日常/生产部署**：优先使用 **OCI 容器驱动（`kiri`、`docker`、`podman`）** 或 **`firecracker`**；它们具备独立的镜像文件系统、cgroups 资源硬配额以及灵活的网络模式（如 `--oci-network bridge` 连接外部 AI API，或后续配合白名单代理使用 `--oci-network none`）。
 - **`namespace` 驱动定位**：**主要用于无容器引擎环境下的自动化测试、CI 与本地离线回归**（零镜像依赖、强制 `CLONE_NEWNET` 零外网便于验证隔离与 `SCM_RIGHTS` 端口转发）；不作为日常连接外部 AI API 的首选运行时。
 
-`fusebox-sandbox` 的 `--driver` 默认值为 `auto`（[orchestrator.go](../internal/sandbox/orchestrator.go) 的 `SelectDriverWithSocket`），按以下优先级自动探测：
+`fusebox-sandbox` 的 `--driver` 默认值为 `auto`（[orchestrator.go](../internal/sandbox/orchestrator.go) 的 `SelectDriverWithSocket`）：
 
 ```text
-kiri -> docker -> podman -> namespace
+namespace   # Linux 上只要 namespace 驱动可用就选用它（即使本机装了 Docker / Kiri / Podman）
 ```
 
-需要强内核隔离微虚拟机时显式指定 `--driver firecracker`。
+OCI 运行时与 Firecracker 必须显式指定：`--driver kiri`、`--driver docker`、`--driver podman`、`--driver firecracker`。非 Linux 主机上 `auto` 才会回退到已安装的 OCI 运行时。
 
 ### 1.3 各驱动原理与局限对照表
 
@@ -99,7 +99,7 @@ kiri -> docker -> podman -> namespace
 | **查看图片/截图** | 原生 `Read("/workspace/shot.png")` | 直接走 FUSE 读取（>1 MiB 触发 `EFBIG` 保护） | `Bash("scp device:/C:/proj/shot.png /tmp/s.png")` -> 原生 `Read("/tmp/s.png")` -> 删除 | 经 `session-ssh/bin/scp` 垫片拉到 Linux 服务端临时文件，再由服务端原生 `Read` 打开 |
 | **装容器内工具 / 读 `/tmp`** | `Bash("apt-get ...")` / `Bash("cp /tmp/a /workspace/a")` | `ClassifyVenue=Container` -> 剥离 shim 后在沙箱本地执行（通用文件工具经 FUSE 互通；下放工具混用 `/tmp` 报 `exit 126` 提示用 `/workspace/.fusebox-tmp`） | 直接调不带 `ssh` 的 `Bash(...)` 或原生 `Read/Edit` | 直接在 Linux 服务端容器本地执行（不经 SSH） |
 | **系统信息 / 查杀进程** | `Bash("uname -a")` / `Bash("ps aux")` / `Bash("kill 2001")` | `proxy-bash` 走 `ctrl.sock` 返回虚拟宿主信息与本会话 `vPID`；`kill` 发 `exec.signal(tree=true)` 整树终止 | `Bash("ssh device-pwsh <<'PS'\nGet-Process / Stop-Process\nPS")` | 需显式连到本机 PowerShell 查杀（服务端本地 `ps` 只看得到 Linux 服务端；Git Bash `ps` 只看得到自身子进程） |
-| **访问本机 Web Dev Server / 调试端口** | `fusebox-sandbox --forward 5173:5173`，沙箱内访问 `http://127.0.0.1:5173` | 复用同一条 WS 的 `net.open`/`net.data`/`net.close` 中继到本地端口（受 `allowed_ports` 白名单限制） | 通过本机浏览器直接访问，或模型经 `ssh device-pwsh` 在本机 `curl`/`Invoke-WebRequest` | 不做反向本地端口映射给云端容器，默认由本机内部脚本探测 |
+| **访问本机 Web Dev Server / 调试端口** | `fusebox-sandbox --forward 5173:5173`，沙箱内访问 `http://127.0.0.1:5173` | 复用同一条 WS 的 `net.open`/`net.data`/`net.close` 中继到本机 loopback（默认允许来自 LAN/WireGuard/ZeroTier 的对端；非空 `allowed_ports` 才是白名单；公网源默认拒绝） | 通过本机浏览器直接访问，或模型经 `ssh device-pwsh` 在本机 `curl`/`Invoke-WebRequest` | 不做反向本地端口映射给云端容器，默认由本机内部脚本探测 |
 
 ---
 

@@ -234,7 +234,7 @@ func TestBuildOCIRunArgsIncludesExtraPathDirsAfterShims(t *testing.T) {
 	}
 }
 
-func TestSelectDriverAutoPriorityOrder(t *testing.T) {
+func TestSelectDriverAutoPrefersNamespace(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX PATH executable lookup test")
 	}
@@ -245,7 +245,6 @@ func TestSelectDriverAutoPriorityOrder(t *testing.T) {
 		}
 	}
 
-	// 1. Empty PATH + no ~/.kiri socket -> falls back to namespace.
 	emptyDir := t.TempDir()
 	t.Setenv("PATH", emptyDir)
 	t.Setenv("HOME", emptyDir)
@@ -255,30 +254,47 @@ func TestSelectDriverAutoPriorityOrder(t *testing.T) {
 		t.Fatalf("empty PATH: drv=%v resolved=%q err=%v", drv, resolved, err)
 	}
 
-	// 2. Only podman -> picks podman.
 	podmanDir := t.TempDir()
 	makeFakeBin(podmanDir, "podman")
-	t.Setenv("PATH", podmanDir)
-	drv, resolved, err = SelectDriverWithSocket("auto", "", "")
-	if err != nil || drv.Name() != "oci" || resolved != "podman" {
-		t.Fatalf("podman only: drv=%v resolved=%q err=%v", drv, resolved, err)
-	}
-
-	// 3. Docker + podman -> picks docker.
 	dockerDir := t.TempDir()
 	makeFakeBin(dockerDir, "docker")
-	t.Setenv("PATH", podmanDir+string(os.PathListSeparator)+dockerDir)
-	drv, resolved, err = SelectDriverWithSocket("auto", "", "")
-	if err != nil || drv.Name() != "oci" || resolved != "docker" {
-		t.Fatalf("docker+podman: drv=%v resolved=%q err=%v", drv, resolved, err)
-	}
-
-	// 4. Kiri + docker + podman -> picks kiri.
 	kiriDir := t.TempDir()
 	makeFakeBin(kiriDir, "kiri")
-	t.Setenv("PATH", podmanDir+string(os.PathListSeparator)+dockerDir+string(os.PathListSeparator)+kiriDir)
+	t.Setenv("PATH", strings.Join([]string{podmanDir, dockerDir, kiriDir}, string(os.PathListSeparator)))
+
 	drv, resolved, err = SelectDriverWithSocket("auto", "", "")
+	if err != nil {
+		t.Fatalf("auto with oci bins: %v", err)
+	}
+	if NamespaceDriverAvailable() {
+		if drv.Name() != "namespace" || resolved != "namespace" {
+			t.Fatalf("auto must select namespace on Linux even when docker/kiri/podman exist: drv=%v resolved=%q", drv.Name(), resolved)
+		}
+	} else if drv.Name() != "oci" || resolved != "kiri" {
+		t.Fatalf("non-Linux auto fallback: drv=%v resolved=%q", drv.Name(), resolved)
+	}
+
+	drv, resolved, err = SelectDriverWithSocket("docker", "", "")
+	if err != nil || drv.Name() != "oci" || resolved != "docker" {
+		t.Fatalf("explicit docker: drv=%v resolved=%q err=%v", drv, resolved, err)
+	}
+	drv, resolved, err = SelectDriverWithSocket("kiri", "", "")
 	if err != nil || drv.Name() != "oci" || resolved != "kiri" {
-		t.Fatalf("kiri+docker+podman: drv=%v resolved=%q err=%v", drv, resolved, err)
+		t.Fatalf("explicit kiri: drv=%v resolved=%q err=%v", drv, resolved, err)
+	}
+	drv, resolved, err = SelectDriverWithSocket("podman", "", "")
+	if err != nil || drv.Name() != "oci" || resolved != "podman" {
+		t.Fatalf("explicit podman: drv=%v resolved=%q err=%v", drv, resolved, err)
+	}
+	drv, resolved, err = SelectDriverWithSocket("firecracker", "", "")
+	if err != nil || drv.Name() != "firecracker" || resolved != "firecracker" {
+		t.Fatalf("explicit firecracker: drv=%v resolved=%q err=%v", drv, resolved, err)
+	}
+	drv, resolved, err = SelectDriverWithSocket("auto", "docker", "")
+	if err != nil {
+		t.Fatalf("auto + ociRuntime docker: %v", err)
+	}
+	if NamespaceDriverAvailable() && (drv.Name() != "namespace" || resolved != "namespace") {
+		t.Fatalf("auto must ignore ociRuntime when namespace is available: drv=%v resolved=%q", drv.Name(), resolved)
 	}
 }

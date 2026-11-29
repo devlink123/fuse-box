@@ -117,7 +117,7 @@ func parseSandboxCLIArgs(args []string) (sandboxCLIOptions, error) {
 	fs := flag.NewFlagSet("fusebox-sandbox", flag.ContinueOnError)
 	fs.SetOutput(os.NewFile(0, os.DevNull))
 
-	driver := fs.String("driver", "auto", "Sandbox backend: auto (kiri -> docker -> podman -> namespace), kiri, docker, podman, oci, namespace, or firecracker")
+	driver := fs.String("driver", "auto", "Sandbox backend: auto (namespace when available; never silently picks docker/kiri/podman), kiri, docker, podman, oci, namespace, or firecracker")
 	serverURL := fs.String("server", "ws://127.0.0.1:8765/v1/tunnel", "Host Agent WebSocket tunnel URL")
 	token := fs.String("token", os.Getenv("FUSEBOX_TOKEN"), "Tunnel Bearer authentication token")
 	sessionID := fs.String("session", "", "Optional explicit session ID")
