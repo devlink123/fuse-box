@@ -361,6 +361,16 @@ func TestEndToEndReverseConnectWithPinnedTLSInsideIsolatedSandbox(t *testing.T) 
 		}
 	}()
 
+	// Fake upstream AI API server outside the isolated namespace to verify --ai-proxy via SandboxNetListener.
+	aiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer NS_INJECTED_SECRET" {
+			http.Error(w, "missing injected auth", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte("AI_PROXY_NS_OK"))
+	}))
+	defer aiUpstream.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	sess, err := sandbox.StartManagedSession(ctx, sandbox.OrchestratorConfig{
@@ -373,6 +383,13 @@ func TestEndToEndReverseConnectWithPinnedTLSInsideIsolatedSandbox(t *testing.T) 
 		GuestWorkspace:   "/workspace",
 		EnableSeccomp:    true,
 		InjectAgentGuide: true,
+		AIProxy: sandbox.AIProxyConfig{
+			Enabled:              true,
+			UpstreamURL:          aiUpstream.URL,
+			GuestPort:            18088,
+			AllowPrivateUpstream: true,
+			InjectHeaders:        map[string]string{"Authorization": "Bearer NS_INJECTED_SECRET"},
+		},
 	})
 	if err != nil {
 		t.Fatalf("StartManagedSession (reverse): %v", err)
@@ -382,7 +399,7 @@ func TestEndToEndReverseConnectWithPinnedTLSInsideIsolatedSandbox(t *testing.T) 
 	var stdout, stderr bytes.Buffer
 	rc, err := sess.Instance.Exec(ctx, sandbox.ExecRequest{
 		Command: []string{"/usr/bin/python3", "-c", `
-import json, subprocess
+import json, subprocess, urllib.request
 with open("/workspace/hello.txt") as f:
     assert f.read() == "hello-reverse-pc\n"
 with open("/workspace/from_sandbox.txt", "w") as f:
@@ -393,6 +410,8 @@ guide = open("/opt/fusebox/AGENT_GUIDE.md").read()
 assert "fusebox-logs" in guide and "EFBIG" in guide, guide
 claude_md = open("/home/sandbox/.claude/CLAUDE.md").read()
 assert "/opt/fusebox/AGENT_GUIDE.md" in claude_md, claude_md
+with urllib.request.urlopen("http://127.0.0.1:18088/v1/messages", timeout=5) as resp:
+    assert resp.read().decode() == "AI_PROXY_NS_OK"
 r = subprocess.run(["bash", "-c", "python3 -c 'print(40+2)'"], cwd="/workspace", capture_output=True, text=True)
 assert r.returncode == 0 and "42" in r.stdout, r.stderr
 lg = subprocess.run(["fusebox-logs"], cwd="/workspace", capture_output=True, text=True)

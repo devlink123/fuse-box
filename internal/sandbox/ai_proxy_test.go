@@ -88,37 +88,61 @@ func TestAIAPIProxyHeaderInjectionPathJoinAndConnectBlock(t *testing.T) {
 	}
 }
 
-func TestAIAPIProxyBlocksPrivateIPSSRFByDefault(t *testing.T) {
-	proxy, err := NewAIAPIProxy(AIProxyConfig{
-		Enabled:              true,
-		UpstreamURL:          "http://metadata.internal/latest",
-		AllowPrivateUpstream: false,
-		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
-			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewAIAPIProxy: %v", err)
-	}
-	defer proxy.Close()
+func TestAIAPIProxyBlocksPrivateUnspecifiedSSRFAndPathTraversal(t *testing.T) {
+	for _, blockedIP := range []string{"169.254.169.254", "0.0.0.0", "::", "224.0.0.1"} {
+		ipStr := blockedIP
+		proxy, err := NewAIAPIProxy(AIProxyConfig{
+			Enabled:              true,
+			UpstreamURL:          "http://metadata.internal/latest",
+			AllowPrivateUpstream: false,
+			LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr(ipStr)}, nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAIAPIProxy(%s): %v", ipStr, err)
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			proxy.Close()
+			t.Fatal(err)
+		}
+		if err := proxy.ServeListener(ln); err != nil {
+			proxy.Close()
+			t.Fatal(err)
+		}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := proxy.ServeListener(ln); err != nil {
-		t.Fatal(err)
-	}
+		c := &http.Client{Timeout: 5 * time.Second}
+		resp, err := c.Get("http://" + ln.Addr().String() + "/meta-data")
+		if err != nil {
+			proxy.Close()
+			t.Fatalf("get(%s): %v", ipStr, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadGateway {
+			proxy.Close()
+			t.Fatalf("expected 502 for blocked IP %s, got %d: %s", ipStr, resp.StatusCode, string(body))
+		}
+		// Must not leak raw IP or internal DNS error to the untrusted sandbox.
+		if strings.Contains(string(body), ipStr) {
+			proxy.Close()
+			t.Fatalf("error body leaked blocked IP %s: %s", ipStr, string(body))
+		}
 
-	c := &http.Client{Timeout: 5 * time.Second}
-	resp, err := c.Get("http://" + ln.Addr().String() + "/meta-data")
-	if err != nil {
-		t.Fatalf("get: %v", err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "refusing non-public upstream IP") {
-		t.Fatalf("expected SSRF refusal (502), got %d: %s", resp.StatusCode, string(body))
+		// Path traversal (`..` or `%2e%2e`) must be rejected with 400.
+		travReq, _ := http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/%2e%2e/secret", nil)
+		travResp, err := c.Do(travReq)
+		if err != nil {
+			proxy.Close()
+			t.Fatalf("traversal req: %v", err)
+		}
+		travResp.Body.Close()
+		if travResp.StatusCode != http.StatusBadRequest {
+			proxy.Close()
+			t.Fatalf("expected 400 for path traversal, got %d", travResp.StatusCode)
+		}
+		proxy.Close()
 	}
 }
 

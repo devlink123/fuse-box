@@ -70,6 +70,9 @@ func RunNetBridge(rawSpecs []string, stderr io.Writer) int {
 		listeners = append(listeners, ln)
 	}
 
+	const maxConcurrentBridges = 256
+	sem := make(chan struct{}, maxConcurrentBridges)
+
 	var wg sync.WaitGroup
 	for i, ln := range listeners {
 		sockPath := specs[i].UnixSock
@@ -81,7 +84,15 @@ func RunNetBridge(rawSpecs []string, stderr io.Writer) int {
 				if err != nil {
 					return
 				}
-				go bridgeTCPToUnix(conn, unixSock)
+				select {
+				case sem <- struct{}{}:
+					go func(c net.Conn) {
+						defer func() { <-sem }()
+						bridgeTCPToUnix(c, unixSock)
+					}(conn)
+				default:
+					_ = conn.Close()
+				}
 			}
 		}(ln, sockPath)
 	}

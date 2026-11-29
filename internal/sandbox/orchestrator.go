@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -189,6 +190,8 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		if shortRunDir != "" {
 			_ = os.RemoveAll(shortRunDir)
 		}
+		// Never leave synced session home/credentials on disk after a failed startup.
+		_ = os.RemoveAll(homeDir)
 	}
 
 	if cfg.ProxyBashBin != "" {
@@ -392,10 +395,10 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 			if len(extHdrs) > 0 {
 				mergedHdrs := make(map[string]string, len(extHdrs)+len(aiCfg.InjectHeaders))
 				for k, v := range extHdrs {
-					mergedHdrs[k] = v
+					mergedHdrs[http.CanonicalHeaderKey(strings.TrimSpace(k))] = v
 				}
 				for k, v := range aiCfg.InjectHeaders {
-					mergedHdrs[k] = v
+					mergedHdrs[http.CanonicalHeaderKey(strings.TrimSpace(k))] = v
 				}
 				aiCfg.InjectHeaders = mergedHdrs
 			}
@@ -432,6 +435,10 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 				cleanupEarly()
 				return nil, fmt.Errorf("--ai-proxy with OCI driver requires --proxy-bash binary")
 			}
+			sockMode := ociSocketPerm(cfg.OCIUser, cfg.OCIUserns)
+			if sockMode == 0o600 {
+				_ = os.Chmod(runDir, 0o700)
+			}
 			sockPath := filepath.Join(runDir, "ai-proxy.sock")
 			_ = os.Remove(sockPath)
 			uLn, lErr := net.Listen("unix", sockPath)
@@ -442,7 +449,14 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 				cleanupEarly()
 				return nil, fmt.Errorf("listen ai-proxy unix socket: %w", lErr)
 			}
-			_ = os.Chmod(sockPath, 0o666)
+			if cErr := os.Chmod(sockPath, sockMode); cErr != nil {
+				_ = uLn.Close()
+				cleanupAIProxy()
+				_ = mnt.Unmount()
+				_ = ctrl.Close()
+				cleanupEarly()
+				return nil, fmt.Errorf("chmod ai-proxy unix socket: %w", cErr)
+			}
 			if err := aiProxy.ServeListener(uLn); err != nil {
 				_ = uLn.Close()
 				cleanupAIProxy()
@@ -457,31 +471,52 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 
 	// For OCI containers (especially under --oci-network none), expose --forward rules over
 	// session-scoped Unix sockets in /opt/fusebox/run bridged onto container 127.0.0.1:<port>.
-	if drv.Name() == "oci" && len(cfg.ForwardPorts) > 0 && cfg.ProxyBashBin != "" {
-		ociForwarded = true
-		for idx, fwd := range cfg.ForwardPorts {
-			rHost := fwd.RemoteHost
-			if rHost == "" {
-				rHost = "127.0.0.1"
-			}
-			listen := fwd.LocalListen
-			if listen == "" {
-				listen = fmt.Sprintf("127.0.0.1:%d", fwd.RemotePort)
-			}
-			sockName := fmt.Sprintf("fwd-%d.sock", idx)
-			sockPath := filepath.Join(runDir, sockName)
-			_ = os.Remove(sockPath)
-			uLn, lErr := net.Listen("unix", sockPath)
-			if lErr != nil {
+	if drv.Name() == "oci" && len(cfg.ForwardPorts) > 0 {
+		if cfg.ProxyBashBin == "" {
+			if strings.TrimSpace(cfg.OCINetwork) == "" || strings.EqualFold(strings.TrimSpace(cfg.OCINetwork), "none") {
 				cleanupAIProxy()
 				_ = mnt.Unmount()
 				_ = ctrl.Close()
 				cleanupEarly()
-				return nil, fmt.Errorf("listen unix port forward %s: %w", listen, lErr)
+				return nil, fmt.Errorf("--forward with OCI --oci-network none requires --proxy-bash binary")
 			}
-			_ = os.Chmod(sockPath, 0o666)
-			ctrl.PortForwarder().ServeListener(uLn, rHost, fwd.RemotePort)
-			ociNetBridges = append(ociNetBridges, fmt.Sprintf("%s=/opt/fusebox/run/%s", listen, sockName))
+		} else {
+			ociForwarded = true
+			sockMode := ociSocketPerm(cfg.OCIUser, cfg.OCIUserns)
+			if sockMode == 0o600 {
+				_ = os.Chmod(runDir, 0o700)
+			}
+			for idx, fwd := range cfg.ForwardPorts {
+				rHost := fwd.RemoteHost
+				if rHost == "" {
+					rHost = "127.0.0.1"
+				}
+				listen := fwd.LocalListen
+				if listen == "" {
+					listen = fmt.Sprintf("127.0.0.1:%d", fwd.RemotePort)
+				}
+				sockName := fmt.Sprintf("fwd-%d.sock", idx)
+				sockPath := filepath.Join(runDir, sockName)
+				_ = os.Remove(sockPath)
+				uLn, lErr := net.Listen("unix", sockPath)
+				if lErr != nil {
+					cleanupAIProxy()
+					_ = mnt.Unmount()
+					_ = ctrl.Close()
+					cleanupEarly()
+					return nil, fmt.Errorf("listen unix port forward %s: %w", listen, lErr)
+				}
+				if cErr := os.Chmod(sockPath, sockMode); cErr != nil {
+					_ = uLn.Close()
+					cleanupAIProxy()
+					_ = mnt.Unmount()
+					_ = ctrl.Close()
+					cleanupEarly()
+					return nil, fmt.Errorf("chmod unix port forward %s: %w", listen, cErr)
+				}
+				ctrl.PortForwarder().ServeListener(uLn, rHost, fwd.RemotePort)
+				ociNetBridges = append(ociNetBridges, fmt.Sprintf("%s=/opt/fusebox/run/%s", listen, sockName))
+			}
 		}
 	}
 
@@ -534,16 +569,16 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 
 	netListenerProvider, hasSandboxNetns := inst.(SandboxNetListener)
 	if aiProxy != nil && drv.Name() != "oci" {
-		aiListenAddr := fmt.Sprintf("127.0.0.1:%d", aiGuestPort)
-		var (
-			aiLn net.Listener
-			lErr error
-		)
-		if hasSandboxNetns {
-			aiLn, lErr = netListenerProvider.ListenTCP(aiListenAddr)
-		} else {
-			aiLn, lErr = net.Listen("tcp", aiListenAddr)
+		if !hasSandboxNetns {
+			_ = inst.Stop(ctx)
+			cleanupAIProxy()
+			_ = mnt.Unmount()
+			_ = ctrl.Close()
+			cleanupEarly()
+			return nil, fmt.Errorf("--ai-proxy is not supported by driver %q (refusing to bind key-injecting proxy on host network stack)", drv.Name())
 		}
+		aiListenAddr := fmt.Sprintf("127.0.0.1:%d", aiGuestPort)
+		aiLn, lErr := netListenerProvider.ListenTCP(aiListenAddr)
 		if lErr != nil {
 			_ = inst.Stop(ctx)
 			cleanupAIProxy()
@@ -639,6 +674,21 @@ func FetchAgentGuide(ctx context.Context, cfg OrchestratorConfig) (string, error
 	info := BuildSessionInfo(cfg, resolvedDriver, ctrl.Capabilities())
 	_ = ctrl.Close()
 	return RenderAgentGuide(info), nil
+}
+
+func ociSocketPerm(ociUser, ociUserns string) os.FileMode {
+	if strings.TrimSpace(ociUserns) != "" && strings.TrimSpace(ociUserns) != "host" && strings.TrimSpace(ociUserns) != "keep-id" {
+		return 0o666
+	}
+	u := strings.TrimSpace(ociUser)
+	if u == "" {
+		return 0o600
+	}
+	expected := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	if u == expected || u == fmt.Sprintf("%d", os.Getuid()) {
+		return 0o600
+	}
+	return 0o666
 }
 
 func (m *ManagedSession) Close() error {

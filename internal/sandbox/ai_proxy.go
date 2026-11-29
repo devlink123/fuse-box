@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -45,6 +46,7 @@ type AIAPIProxy struct {
 	allowedHosts map[string]struct{}
 	inject       map[string]string
 	allowPrivate bool
+	tr           *http.Transport
 	srv          *http.Server
 
 	mu        sync.Mutex
@@ -136,7 +138,7 @@ func NewAIAPIProxy(cfg AIProxyConfig) (*AIAPIProxy, error) {
 			}
 			if !p.allowPrivate {
 				for _, ip := range ips {
-					if transport.ClassifyAddr(ip) != transport.ScopePublic {
+					if !ip.IsGlobalUnicast() || transport.ClassifyAddr(ip) != transport.ScopePublic {
 						return nil, fmt.Errorf("ai proxy: refusing non-public upstream IP %s for %s (pass --ai-proxy-allow-private to opt in)", ip, host)
 					}
 				}
@@ -154,6 +156,7 @@ func NewAIAPIProxy(cfg AIProxyConfig) (*AIAPIProxy, error) {
 		},
 	}
 
+	p.tr = tr
 	rp := &httputil.ReverseProxy{
 		Transport:     tr,
 		FlushInterval: -1, // Immediate flush for SSE token streaming (text/event-stream).
@@ -173,8 +176,9 @@ func NewAIAPIProxy(cfg AIProxyConfig) (*AIAPIProxy, error) {
 				}
 			}
 		},
-		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-			http.Error(w, fmt.Sprintf("fusebox ai-proxy upstream error: %v", err), http.StatusBadGateway)
+		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+			// Never leak raw host DNS/IP/dial errors to the untrusted sandbox.
+			http.Error(w, "fusebox ai-proxy: upstream request failed", http.StatusBadGateway)
 		},
 	}
 
@@ -183,6 +187,11 @@ func NewAIAPIProxy(cfg AIProxyConfig) (*AIAPIProxy, error) {
 			http.Error(w, "CONNECT tunneling is disabled by fusebox ai-proxy", http.StatusMethodNotAllowed)
 			return
 		}
+		if hasDotDotSegment(r.URL.Path) || hasDotDotSegment(r.URL.EscapedPath()) {
+			http.Error(w, "invalid request path", http.StatusBadRequest)
+			return
+		}
+		r.URL.Path = path.Clean("/" + r.URL.Path)
 		rp.ServeHTTP(w, r)
 	})
 
@@ -223,10 +232,25 @@ func (p *AIAPIProxy) Close() error {
 	p.mu.Unlock()
 
 	err := p.srv.Close()
+	if p.tr != nil {
+		p.tr.CloseIdleConnections()
+	}
 	for _, ln := range lns {
 		_ = ln.Close()
 	}
 	return err
+}
+
+func hasDotDotSegment(p string) bool {
+	if strings.Contains(strings.ToLower(p), "%2e") {
+		return true
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // ExtractAIProxyFromClaudeSettings reads ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN /
