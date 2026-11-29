@@ -3,6 +3,7 @@ package pathmap
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -116,5 +117,44 @@ func TestMapperWindowsSemanticsAndConfinement(t *testing.T) {
 	mode, ro := m.SynthesizeMode("build.sh", info)
 	if ro || (mode&0111) == 0 {
 		t.Fatalf("expected build.sh to have synthesized executable bit, mode=%o", mode)
+	}
+}
+
+func TestSynthesizeModeHonorsLinuxExecBitsWithWindowsSemantics(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("linux host execute bits")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pip")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewMapper(Config{
+		WorkspacePrefix:  "/workspace",
+		HostRoot:         dir,
+		WindowsSemantics: true,
+		CaseSensitive:    false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, _ := m.SynthesizeMode("pip", info)
+	if mode&0111 != 0 {
+		t.Fatalf("0644 pip should not look executable, mode=%o", mode)
+	}
+	if err := os.Chmod(path, 0755); err != nil {
+		t.Fatal(err)
+	}
+	info, err = os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, _ = m.SynthesizeMode("pip", info)
+	if mode&0111 == 0 {
+		t.Fatalf("0755 pip must report +x under WindowsSemantics on Linux, mode=%o", mode)
 	}
 }

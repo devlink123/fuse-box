@@ -150,15 +150,15 @@ func (o sandboxCLIOptions) OrchestratorConfig() (sandbox.OrchestratorConfig, err
 		})
 	}
 	return sandbox.OrchestratorConfig{
-		DriverName:               o.Driver,
-		StateRootDir:             o.StateRoot,
-		SessionID:                o.SessionID,
-		ServerURL:                o.ServerURL,
-		AuthToken:                o.AuthToken,
-		ProxyBashBin:             o.ProxyBash,
-		ClaudeGlobalSrc:          o.ClaudeDir,
-		GuestWorkspace:           "/workspace",
-		EnableSeccomp:            o.Seccomp,
+		DriverName:      o.Driver,
+		StateRootDir:    o.StateRoot,
+		SessionID:       o.SessionID,
+		ServerURL:       o.ServerURL,
+		AuthToken:       o.AuthToken,
+		ProxyBashBin:    o.ProxyBash,
+		ClaudeGlobalSrc: o.ClaudeDir,
+		GuestWorkspace:  "/workspace",
+		EnableSeccomp:   o.Seccomp,
 		Limits: sandbox.ResourceLimits{
 			MemoryMB: o.MemMB,
 			CPUs:     o.CPUs,

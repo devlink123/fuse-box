@@ -1050,3 +1050,89 @@ func (a *Agent) handleFSReadLink(ctx context.Context, sess *sessionState, env *p
 	a.auditFSRead(sess, "fs.read_link", norm, safeTarget, 0, nil, start)
 	return protocol.ReadLinkResponse{Target: safeTarget}, nil
 }
+
+func (a *Agent) handleFSSymlink(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	if cached, ok := a.lookupIdem(sess, env.IdempotencyKey); ok {
+		return cached, nil
+	}
+	start := time.Now()
+	req, err := decodeParams[protocol.SymlinkRequest](env.Params)
+	if err != nil {
+		return nil, err
+	}
+	if a.cfg.Mapper.IsReadOnly() {
+		return nil, protocol.NewErrnoError(protocol.ErrnoACCES, "workspace is read-only")
+	}
+	norm, hostPath, err := a.cfg.Mapper.ToHostNoFollowFinal(req.Path)
+	if err != nil {
+		return nil, err
+	}
+	if norm == "/" {
+		return nil, protocol.NewErrnoError(protocol.ErrnoPERM, "cannot replace workspace root with a symlink")
+	}
+	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, 0); err != nil {
+		a.auditFSWrite(sess, "fs.symlink", norm, req.Target, 0, err, start)
+		return nil, err
+	}
+	if _, err := a.cfg.Mapper.CheckCaseCollision(filepath.Dir(hostPath), filepath.Base(hostPath), true); err != nil {
+		return nil, err
+	}
+	safeTarget, err := a.cfg.Mapper.ValidateSymlinkTarget(norm, req.Target)
+	if err != nil {
+		a.auditFSWrite(sess, "fs.symlink", norm, req.Target, 0, err, start)
+		return nil, err
+	}
+	if err := os.Symlink(safeTarget, hostPath); err != nil {
+		err = protocol.ClassifyOSError(err)
+		a.auditFSWrite(sess, "fs.symlink", norm, safeTarget, 0, err, start)
+		return nil, err
+	}
+	info, err := os.Lstat(hostPath)
+	if err != nil {
+		return nil, protocol.ClassifyOSError(err)
+	}
+	attr := a.buildAttr(norm, info)
+	a.storeIdem(sess, env.IdempotencyKey, attr)
+	a.auditFSWrite(sess, "fs.symlink", norm, safeTarget, 0, nil, start)
+	return attr, nil
+}
+
+func (a *Agent) handleFSSetMode(ctx context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
+	req, err := decodeParams[protocol.SetModeRequest](env.Params)
+	if err != nil {
+		return nil, err
+	}
+	if a.cfg.Mapper.IsReadOnly() {
+		return nil, protocol.NewErrnoError(protocol.ErrnoACCES, "workspace is read-only")
+	}
+	norm, hostPath, err := a.cfg.Mapper.ToHostNoFollowFinal(req.Path)
+	if err != nil {
+		return nil, err
+	}
+	if err := a.cfg.Policy.CheckWrite(ctx, sess.id, norm, 0); err != nil {
+		a.auditFSWrite(sess, "fs.set_mode", norm, fmt.Sprintf("mode=%o", req.Mode), 0, err, start)
+		return nil, err
+	}
+	info, err := os.Lstat(hostPath)
+	if err != nil {
+		err = protocol.ClassifyOSError(err)
+		a.auditFSWrite(sess, "fs.set_mode", norm, "", 0, err, start)
+		return nil, err
+	}
+	// Symlink mode is not meaningful on Linux; SynthesizeMode already reports 0777.
+	if info.Mode()&os.ModeSymlink == 0 {
+		perm := os.FileMode(req.Mode & 0777)
+		if err := os.Chmod(hostPath, perm); err != nil {
+			err = protocol.ClassifyOSError(err)
+			a.auditFSWrite(sess, "fs.set_mode", norm, fmt.Sprintf("mode=%o", req.Mode), 0, err, start)
+			return nil, err
+		}
+		info, err = os.Lstat(hostPath)
+		if err != nil {
+			return nil, protocol.ClassifyOSError(err)
+		}
+	}
+	a.auditFSWrite(sess, "fs.set_mode", norm, fmt.Sprintf("mode=%o", req.Mode&0777), 0, nil, start)
+	return a.buildAttr(norm, info), nil
+}

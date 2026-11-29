@@ -158,11 +158,21 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 	}
 	usernsMode := spec.OCIUserns
 	if usernsMode == "" {
-		if spec.OCIRuntime == "podman" {
+		switch spec.OCIRuntime {
+		case "podman":
 			usernsMode = "keep-id"
-		} else {
+		case "kiri":
+			// Kiri 0.2.2's docker-compatible CLI rejects --userns private/keep-id
+			// ("invalid USER mode"). --userns host is accepted and matches omit.
+			usernsMode = "host"
+		default:
 			usernsMode = "private"
 		}
+	}
+
+	user := spec.OCIUser
+	if user == "" {
+		user = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 	}
 
 	args := []string{
@@ -171,7 +181,7 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		"--hostname", hn,
 		"--network", netMode,
 		"--userns", usernsMode,
-		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
+		"--user", user,
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
 		"--cap-drop", "ALL",
@@ -183,7 +193,7 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		"--workdir", ws,
 		"-e", "HOME=/home/sandbox",
 		"-e", "TMPDIR=/tmp",
-		"-e", "PATH=/opt/fusebox/shims:/usr/local/bin:/usr/bin:/bin",
+		"-e", "PATH=/opt/fusebox/shims:/home/sandbox/.local/bin:/usr/local/bin:/usr/bin:/bin",
 		"-e", "TZ=" + tz,
 		"-e", bashproxy.EnvWorkspaceMount + "=" + ws,
 		"-e", bashproxy.EnvRealBash + "=/bin/bash",
@@ -213,6 +223,17 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		)
 	}
 
+	for _, b := range spec.ExtraBinds {
+		if b.Host == "" || b.Guest == "" {
+			continue
+		}
+		mode := "rw"
+		if b.ReadOnly {
+			mode = "ro"
+		}
+		args = append(args, "-v", fmt.Sprintf("%s:%s:%s", b.Host, b.Guest, mode))
+	}
+
 	if spec.VProcDir != "" {
 		for _, pf := range []string{"cpuinfo", "meminfo", "uptime", "loadavg"} {
 			src := filepath.Join(spec.VProcDir, "proc", pf)
@@ -238,6 +259,18 @@ func (d *OCIDriver) Start(ctx context.Context, spec SessionSpec) (Instance, erro
 	cliBin, envExtra, err := DetectOCIRuntime(pref, spec.OCISocket)
 	if err != nil {
 		return nil, err
+	}
+	if spec.OCIRuntime == "" || spec.OCIRuntime == "auto" {
+		switch filepath.Base(cliBin) {
+		case "kiri", "podman":
+			spec.OCIRuntime = filepath.Base(cliBin)
+		default:
+			if pref != "" && pref != "auto" {
+				spec.OCIRuntime = pref
+			} else {
+				spec.OCIRuntime = "docker"
+			}
+		}
 	}
 
 	seccompPath := filepath.Join(spec.SessionStateDir, "oci-seccomp.json")
@@ -294,7 +327,10 @@ func (i *ociInstance) ID() string         { return i.id }
 func (i *ociInstance) DriverName() string { return "oci" }
 
 func (i *ociInstance) Exec(ctx context.Context, req ExecRequest) (int, error) {
-	args := []string{"exec", "-i"}
+	args := []string{"exec"}
+	if req.Stdin != nil {
+		args = append(args, "-i")
+	}
 	if req.Cwd != "" {
 		args = append(args, "-w", req.Cwd)
 	}

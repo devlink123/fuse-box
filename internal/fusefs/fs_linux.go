@@ -4,6 +4,7 @@ package fusefs
 
 import (
 	"context"
+	"log"
 	"os"
 	"path"
 	"strings"
@@ -63,6 +64,9 @@ type MountOptions struct {
 	Debug      bool
 	UID        uint32
 	GID        uint32
+	// Logger, if set, receives go-fuse server diagnostics including
+	// unimplemented-opcode warnings (e.g. historical FUSE_STATX / OPCODE-52).
+	Logger *log.Logger
 }
 
 // MountFUSE mounts the remote workspace onto mountPoint via /dev/fuse.
@@ -93,12 +97,14 @@ func MountFUSE(mountPoint string, ctrl *Controller, opts MountOptions) (*MountHa
 		NegativeTimeout: &zeroDur,
 		UID:             opts.UID,
 		GID:             opts.GID,
+		Logger:          opts.Logger,
 		MountOptions: fuse.MountOptions{
 			Name:          "fusebox",
 			FsName:        "fusebox:" + ctrl.SessionID(),
 			AllowOther:    opts.AllowOther,
 			Debug:         opts.Debug,
 			DisableXAttrs: true,
+			Logger:        opts.Logger,
 		},
 	}
 
@@ -135,6 +141,7 @@ var (
 	_ fs.NodeRmdirer    = (*remoteNode)(nil)
 	_ fs.NodeRenamer    = (*remoteNode)(nil)
 	_ fs.NodeReadlinker = (*remoteNode)(nil)
+	_ fs.NodeSymlinker  = (*remoteNode)(nil)
 	_ fs.NodeStatfser   = (*remoteNode)(nil)
 )
 
@@ -263,7 +270,24 @@ func (n *remoteNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.Set
 		n.ctrl.Cache().PutAttr(vp, attr)
 	}
 
-	// Ignore chmod/chown degradation cleanly on NTFS/mapped root per design doc ("属主与组：一律返回 VM 内运行用户的身份").
+	if mode, ok := in.GetMode(); ok {
+		if wfh, isBuf := fh.(*writeBufHandle); isBuf {
+			wfh.mu.Lock()
+			wfh.mode = mode
+			wfh.mu.Unlock()
+		}
+		err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSSetMode, protocol.SetModeRequest{
+			Path: vp,
+			Mode: mode,
+		}, &attr)
+		if err != nil {
+			return protocol.ToSyscallErrno(err)
+		}
+		n.ctrl.Cache().InvalidatePath(vp)
+		n.ctrl.Cache().PutAttr(vp, attr)
+	}
+
+	// Ignore chown: guest uid/gid are always the sandbox user (design: "属主与组：一律返回 VM 内运行用户的身份").
 	if attr.Path == "" {
 		var err error
 		attr, err = n.ctrl.Stat(ctx, vp)
@@ -514,6 +538,29 @@ func (n *remoteNode) updateSubtreePath(oldPrefix, newPrefix string) {
 			rn.updateSubtreePath(oldPrefix, newPrefix)
 		}
 	}
+}
+
+func (n *remoteNode) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	cp := n.childPath(name)
+	var attr protocol.FileAttr
+	err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "symlink-"+uuid.NewString(), protocol.MethodFSSymlink, protocol.SymlinkRequest{
+		Path:   cp,
+		Target: target,
+	}, &attr)
+	if err != nil {
+		return nil, protocol.ToSyscallErrno(err)
+	}
+	n.ctrl.Cache().InvalidatePath(cp)
+	n.ctrl.Cache().PutAttr(cp, attr)
+	n.fillFuseAttr(attr, &out.Attr)
+	child := &remoteNode{
+		ctrl:   n.ctrl,
+		inodes: n.inodes,
+		uid:    n.uid,
+		gid:    n.gid,
+		vpath:  cp,
+	}
+	return n.NewInode(ctx, child, n.stableAttr(attr)), 0
 }
 
 func (n *remoteNode) Readlink(ctx context.Context) ([]byte, syscall.Errno) {

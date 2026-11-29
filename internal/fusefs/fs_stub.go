@@ -2,7 +2,10 @@
 
 package fusefs
 
-import "fmt"
+import (
+	"fmt"
+	"log"
+)
 
 type MountHandle struct {
 	MountPoint string
@@ -15,6 +18,7 @@ type MountOptions struct {
 	Debug      bool
 	UID        uint32
 	GID        uint32
+	Logger     *log.Logger
 }
 
 func MountFUSE(_ string, _ *Controller, _ MountOptions) (*MountHandle, error) {

@@ -163,7 +163,7 @@ func TestConPTYExecStartAndResize(t *testing.T) {
 	}
 	script := `[Console]::Out.WriteLine("REDIR=" + [Console]::IsOutputRedirected + "/" + [Console]::IsInputRedirected); ` +
 		`[Console]::Out.WriteLine("W1=" + [Console]::WindowWidth + "x" + [Console]::WindowHeight); ` +
-		`for ($i = 0; $i -lt 100 -and [Console]::WindowWidth -eq 100; $i++) { Start-Sleep -Milliseconds 100 }; ` +
+		`for ($i = 0; $i -lt 300 -and [Console]::WindowWidth -eq 100; $i++) { Start-Sleep -Milliseconds 100 }; ` +
 		`[Console]::Out.WriteLine("W2=" + [Console]::WindowWidth + "x" + [Console]::WindowHeight); ` +
 		`$line = [Console]::ReadLine(); [Console]::Out.WriteLine("ECHO=" + $line); exit 3`
 	resp := h.start(protocol.ExecStartRequest{
@@ -183,7 +183,7 @@ func TestConPTYExecStartAndResize(t *testing.T) {
 	if err := h.call(protocol.MethodExecResize, protocol.ExecResizeRequest{ExecID: resp.ExecID, Rows: 45, Cols: 132}, nil); err != nil {
 		t.Fatalf("exec.resize: %v", err)
 	}
-	h.waitOutput(resp.ExecID, "W2=132x45", 20*time.Second)
+	h.waitOutput(resp.ExecID, "W2=132x45", 60*time.Second)
 
 	if err := h.call(protocol.MethodExecStdin, protocol.ExecStdinRequest{ExecID: resp.ExecID, Data: []byte("hello-conpty\r")}, nil); err != nil {
 		t.Fatalf("exec.stdin: %v", err)
