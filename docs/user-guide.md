@@ -520,7 +520,7 @@ cargo test --manifest-path rust/Cargo.toml --workspace
 | `EACCES: command requires interactive approval` | Command matched a `require_approval: true` template (e.g., `openocd`, `dfu-util`, `esptool.py`) and the approval channel denied it (no TTY, no webhook, timeout, or operator said no) | Start `fusebox-agent` with `--approval-mode tty` (interactive terminal), or `--approval-mode webhook --approval-webhook-url ...`; see section 5.1. |
 | `SyncClaudeGlobalDir` conflict error | Both host `~/.claude/<file>` and sandbox copy changed during the same session | Reconcile the conflicting file manually or use a clean `--state-dir` / omit `--claude-dir`. |
 | WSL2 `fusebox-sandbox` times out connecting to Windows `fusebox-agent.exe` (`172.19.0.1`) | Windows Firewall blocks inbound traffic from the WSL2 NAT `vEthernet (WSL)` interface, and WSL2 `127.0.0.1` is isolated in NAT mode | Use reverse-connect (`fusebox-sandbox --listen ...` on WSL2 + `fusebox-agent.exe connect --server wss://<wsl-ip>:<port>/v1/reverse ...` on Windows — zero firewall changes needed), or add a scoped firewall rule / `networkingMode=mirrored`. |
-| Kiri `--oci-network bridge` container cannot reach host gateway `172.17.0.1` (connections time out) | Installing `docker.io` alongside `kiri-lite` creates a `docker0` bridge on `172.17.0.0/16` that appears ahead of `kiri0` (`172.17.0.0/16`) in `ip route`, blackholing return packets to Kiri containers | Disable `docker.service` / `docker.socket` / `containerd.service`, delete the unused bridge (`sudo ip link del docker0`), and symlink `/var/run/docker.sock -> /run/kiri/docker.sock`. |
+| Kiri `--oci-network bridge` container cannot reach host gateway `172.17.0.1` or external internet (connections time out) | Installing `docker.io` alongside `kiri-lite` creates a `docker0` bridge on `172.17.0.0/16` ahead of `kiri0` in `ip route`, sets `iptables -P FORWARD DROP` with `DOCKER-FORWARD` rules that drop `kiri0` packets, and binds NAT `MASQUERADE` to `!docker0` instead of `!kiri0` | Disable `docker.service` / `docker.socket` / `containerd.service`, delete `docker0` (`sudo ip link del docker0`), clear the stale `DOCKER-USER`/`DOCKER-FORWARD` jumps + set `sudo iptables -P FORWARD ACCEPT`, ensure `MASQUERADE` for `172.17.0.0/16 ! -o kiri0`, and restart `kiri.service`. |
 | `claude` fails inside Kiri with `--dangerously-skip-permissions cannot be used with root/sudo privileges` | `fusebox-sandbox` was launched as `root` without `--oci-user`, so the container runs as UID `0` | Run `fusebox-sandbox` under a non-root VPS user granted Kiri access (`sudo kiri host-access <user>`), pass `--oci-user <uid>:<gid>`, or use `--permission-mode acceptEdits --allowedTools "Read,Edit,Bash"`. |
 | `fusebox-agent connect` returns `EOF` every few seconds to a VPS `--listen` port | Cloud security group blocks the `--listen` TCP port, while a local TUN proxy (e.g. Mihomo/Clash fake-IP `198.18.x.x`) accepts the local TCP SYN before closing on upstream timeout | Open the `--listen` TCP port in the VPS cloud security group, or tunnel via `ssh -L 127.0.0.1:18765:127.0.0.1:8765 <vps>` and connect to `wss://127.0.0.1:18765/v1/reverse` with the same `--server-fingerprint`. |
 | `claude` ignores outer `ANTHROPIC_BASE_URL` env var or fails with `ENOTFOUND` on VPS | `~/.claude/settings.json`'s `env.ANTHROPIC_BASE_URL` overrides shell exports, and LAN-only API gateways (e.g. `192.168.x.x` internal DNS) are unreachable from public VPS DNS | Point `settings.json`'s `env.ANTHROPIC_BASE_URL` at a VPS-reachable URL (via Tailscale, SSH reverse forward to the Kiri bridge gateway `172.17.0.1`, or an external HTTPS gateway). |
@@ -543,11 +543,18 @@ Verified end-to-end on Ubuntu 26.04 LTS (`x86_64`) + `kiri-lite` v0.2.2 + Window
    sudo dpkg -i kiri-lite_0.2.2_amd64.deb || sudo apt-get install -f -y
    sudo apt-get update && sudo apt-get install -y docker-cli || sudo apt-get install -y docker.io
 
-   # Important: if docker.io was installed, stop dockerd/containerd and remove docker0
-   # so docker0 (172.17.0.0/16) does not shadow kiri0 (172.17.0.0/16) in the host routing table.
+   # Important: if docker.io was installed, stop dockerd/containerd, remove docker0, and clean up
+   # docker.io's iptables FORWARD DROP / DOCKER-FORWARD rules so kiri0 (172.17.0.0/16) has full egress.
    sudo systemctl disable --now docker.service docker.socket containerd.service 2>/dev/null || true
    sudo ip link del docker0 2>/dev/null || true
+   sudo iptables -P FORWARD ACCEPT
+   sudo iptables -D FORWARD -j DOCKER-USER 2>/dev/null || true
+   sudo iptables -D FORWARD -j DOCKER-FORWARD 2>/dev/null || true
+   sudo iptables -t nat -D POSTROUTING -s 172.17.0.0/16 ! -o docker0 -j MASQUERADE 2>/dev/null || true
+   sudo iptables -t nat -C POSTROUTING -s 172.17.0.0/16 ! -o kiri0 -j MASQUERADE 2>/dev/null || \
+     sudo iptables -t nat -A POSTROUTING -s 172.17.0.0/16 ! -o kiri0 -j MASQUERADE
    sudo ln -sf /run/kiri/docker.sock /var/run/docker.sock
+   sudo systemctl restart kiri
    ```
 
 2. **Create a non-root VPS user (recommended)** so Kiri containers and Claude Code do not run as UID `0`:
