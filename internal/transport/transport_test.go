@@ -132,12 +132,17 @@ func TestReconnectAndExpiry(t *testing.T) {
 	// Shut down server completely so bounded retries exhaust and mount transitions to StateExpired.
 	_ = srv.Close()
 
-	deadline := time.Now().Add(1 * time.Second)
+	// Windows CI can take well over 1s to surface a localhost WebSocket close:
+	// Peer.shutdown may block up to 500ms writing a close frame, and the client
+	// readLoop must observe that close before reconnect/expiry even starts.
+	// The two test redials (20ms+40ms backoff, 200ms dial timeout each) only
+	// begin after that. A 1s wait left the client in StateConnected on main.
+	deadline := time.Now().Add(10 * time.Second)
 	for !expired.Load() && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !expired.Load() || client.State() != StateExpired {
-		t.Fatalf("expected client to enter StateExpired, got %s", client.State())
+		t.Fatalf("expected client to enter StateExpired, got %s expired=%v", client.State(), expired.Load())
 	}
 
 	// Fast-fail check: calls on expired mount return ENOTCONN immediately.
