@@ -44,13 +44,13 @@ func ScrubSecrets(s string) string {
 }
 
 type Row struct {
-	ID         int64  `json:"id"`
-	TsUnixMs   int64  `json:"ts_unix_ms"`
-	TsISO      string `json:"ts_iso"`
-	SessionID  string `json:"session_id"`
-	DeviceID   string `json:"device_id"`
-	Category   string `json:"category"`
-	Operation  string `json:"operation"`
+	ID        int64  `json:"id"`
+	TsUnixMs  int64  `json:"ts_unix_ms"`
+	TsISO     string `json:"ts_iso"`
+	SessionID string `json:"session_id"`
+	DeviceID  string `json:"device_id"`
+	Category  string `json:"category"`
+	Operation string `json:"operation"`
 	// Keep empty strings/zeros in JSONL so DuckDB read_json_auto always materializes a stable schema.
 	Path       string `json:"path"`
 	Command    string `json:"command"`

@@ -44,23 +44,23 @@ type execSubscriber struct {
 // are in-band controls for the running command: "stdin" (Data/EOF), "resize" (Rows/Cols), and "signal".
 // A standalone "exec_resize" (ExecID/Rows/Cols) may also be sent on a fresh connection.
 type ControlRequest struct {
-	Op             string               `json:"op"` // sys_snapshot, kill_vpid, batch_stat, exec_run, exec_resize | in-band: stdin, resize, signal
-	VPID           int                  `json:"vpid,omitempty"`
-	ExecID         string               `json:"exec_id,omitempty"`
-	PTY            *protocol.PTYOptions `json:"pty,omitempty"`
-	Rows           uint16               `json:"rows,omitempty"`
-	Cols           uint16               `json:"cols,omitempty"`
-	Data           []byte               `json:"data,omitempty"`
-	EOF            bool                 `json:"eof,omitempty"`
-	Signal         string               `json:"signal,omitempty"`
-	Paths          []string             `json:"paths,omitempty"`
-	Command        string               `json:"command,omitempty"`
-	Argv           []string             `json:"argv,omitempty"`
-	Cwd            string               `json:"cwd,omitempty"`
-	Env            map[string]string    `json:"env,omitempty"`
-	Shell          string               `json:"shell,omitempty"`
-	TimeoutMs      int64                `json:"timeout_ms,omitempty"`
-	IdempotencyKey string               `json:"idempotency_key,omitempty"`
+	Op             string                            `json:"op"` // sys_snapshot, kill_vpid, batch_stat, exec_run, exec_resize | in-band: stdin, resize, signal
+	VPID           int                               `json:"vpid,omitempty"`
+	ExecID         string                            `json:"exec_id,omitempty"`
+	PTY            *protocol.PTYOptions              `json:"pty,omitempty"`
+	Rows           uint16                            `json:"rows,omitempty"`
+	Cols           uint16                            `json:"cols,omitempty"`
+	Data           []byte                            `json:"data,omitempty"`
+	EOF            bool                              `json:"eof,omitempty"`
+	Signal         string                            `json:"signal,omitempty"`
+	Paths          []string                          `json:"paths,omitempty"`
+	Command        string                            `json:"command,omitempty"`
+	Argv           []string                          `json:"argv,omitempty"`
+	Cwd            string                            `json:"cwd,omitempty"`
+	Env            map[string]string                 `json:"env,omitempty"`
+	Shell          string                            `json:"shell,omitempty"`
+	TimeoutMs      int64                             `json:"timeout_ms,omitempty"`
+	IdempotencyKey string                            `json:"idempotency_key,omitempty"`
 	Report         *protocol.AuditReportNotification `json:"report,omitempty"`
 }
 
