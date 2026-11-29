@@ -67,19 +67,22 @@ type ControlRequest struct {
 	IdempotencyKey string                            `json:"idempotency_key,omitempty"`
 	Report         *protocol.AuditReportNotification `json:"report,omitempty"`
 	VenueConfig    *protocol.ExecVenueConfig         `json:"venue_config,omitempty"`
+	TailBytes      int                               `json:"tail_bytes,omitempty"`
+	Stream         string                            `json:"stream,omitempty"`
 }
 
 // ControlStreamFrame is streamed from Controller back to proxy-bash over the Unix socket.
 type ControlStreamFrame struct {
-	Kind     string             `json:"kind"` // snapshot, started, stdout, stderr, timeout_notice, exit, error, ok
-	ExecID   string             `json:"exec_id,omitempty"`
-	PTY      bool               `json:"pty,omitempty"`
-	Data     []byte             `json:"data,omitempty"`
-	ExitCode int                `json:"exit_code,omitempty"`
-	VPID     int                `json:"vpid,omitempty"`
-	Message  string             `json:"message,omitempty"`
-	Errno    string             `json:"errno,omitempty"`
-	Snapshot *SysSnapshotResult `json:"snapshot,omitempty"`
+	Kind     string                     `json:"kind"` // snapshot, started, stdout, stderr, timeout_notice, exit, error, ok, logs
+	ExecID   string                     `json:"exec_id,omitempty"`
+	PTY      bool                       `json:"pty,omitempty"`
+	Data     []byte                     `json:"data,omitempty"`
+	ExitCode int                        `json:"exit_code,omitempty"`
+	VPID     int                        `json:"vpid,omitempty"`
+	Message  string                     `json:"message,omitempty"`
+	Errno    string                     `json:"errno,omitempty"`
+	Snapshot *SysSnapshotResult         `json:"snapshot,omitempty"`
+	ExecLogs *protocol.ExecLogsResponse `json:"exec_logs,omitempty"`
 }
 
 type SysSnapshotResult struct {
@@ -530,6 +533,40 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 		c.venueOverride = &cp
 		c.mu.Unlock()
 		_ = enc.Encode(ControlStreamFrame{Kind: "ok"})
+
+	case "exec_logs":
+		logsReq := protocol.ExecLogsRequest{
+			ExecID:    req.ExecID,
+			TailBytes: req.TailBytes,
+			Stream:    req.Stream,
+		}
+		if req.VPID > 0 {
+			ent, ok := c.pids.LookupVPID(req.VPID)
+			if !ok {
+				var procResp protocol.ExecListResponse
+				if err := c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodExecList, nil, &procResp); err == nil {
+					c.pids.SyncFromHost(procResp.Processes)
+					ent, ok = c.pids.LookupVPID(req.VPID)
+				}
+			}
+			if !ok {
+				_ = enc.Encode(ControlStreamFrame{
+					Kind:    "error",
+					Errno:   protocol.ErrnoNOENT,
+					Message: fmt.Sprintf("process vpid %d not found in current session", req.VPID),
+				})
+				return
+			}
+			logsReq.ExecID = ent.ExecID
+			logsReq.HostPID = ent.HostPID
+		}
+		var logsResp protocol.ExecLogsResponse
+		if err := c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodExecLogs, logsReq, &logsResp); err != nil {
+			rpcErr := protocol.AsRPCError(err)
+			_ = enc.Encode(ControlStreamFrame{Kind: "error", Errno: rpcErr.Errno, Message: rpcErr.Message})
+			return
+		}
+		_ = enc.Encode(ControlStreamFrame{Kind: "logs", ExecLogs: &logsResp})
 
 	case "kill_vpid":
 		ent, ok := c.pids.LookupVPID(req.VPID)

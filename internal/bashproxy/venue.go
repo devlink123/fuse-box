@@ -107,6 +107,7 @@ func DefaultVenueConfig(workspaceMount string) VenueConfig {
 			"codex", "codex-deepseek",
 			"agy", "agy-headless",
 			"cursor-agent", "agent", "bakeoff-gate",
+			"fusebox-logs",
 		},
 		ContainerOnlyPrefixes: []string{
 			"/etc", "/usr", "/var", "/lib", "/lib64", "/sbin", "/bin", "/opt/fusebox",

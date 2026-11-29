@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -53,19 +54,21 @@ type Config struct {
 	// When false, workspace commands are allowed unless blocked by DeniedFlags/RequireApproval.
 	// Optional HostRoot / WorkspacePrefix used to normalize literal host-root paths out of
 	// Path, Cwd, and RawCommand before policy evaluation, hooks, and audit logging.
-	HostRoot             string            `yaml:"host_root,omitempty" json:"host_root,omitempty"`
-	WorkspacePrefix      string            `yaml:"workspace_prefix,omitempty" json:"workspace_prefix,omitempty"`
-	CaseInsensitivePaths bool              `yaml:"case_insensitive_paths,omitempty" json:"case_insensitive_paths,omitempty"`
-	StrictTemplates      bool              `yaml:"strict_templates" json:"strict_templates"`
-	BlockInlineEval      *bool             `yaml:"block_inline_eval,omitempty" json:"block_inline_eval,omitempty"`
-	RequireDeleteAppr    bool              `yaml:"require_delete_approval" json:"require_delete_approval"`
-	AllowAllEnvVars      bool              `yaml:"allow_all_env_vars,omitempty" json:"allow_all_env_vars,omitempty"`
-	PathRules            []PathRule        `yaml:"path_rules" json:"path_rules"`
-	HostPathRules        []PathRule        `yaml:"host_path_rules,omitempty" json:"host_path_rules,omitempty"`
-	AllowedTemplates     []CommandTemplate `yaml:"allowed_templates" json:"allowed_templates"`
-	AllowedEnvVars       []string          `yaml:"allowed_env_vars" json:"allowed_env_vars"`
-	AllowedPorts         []int             `yaml:"allowed_ports" json:"allowed_ports"`
-	AllowAllLocalPorts   bool              `yaml:"allow_all_local_ports" json:"allow_all_local_ports"`
+	HostRoot               string            `yaml:"host_root,omitempty" json:"host_root,omitempty"`
+	WorkspacePrefix        string            `yaml:"workspace_prefix,omitempty" json:"workspace_prefix,omitempty"`
+	CaseInsensitivePaths   bool              `yaml:"case_insensitive_paths,omitempty" json:"case_insensitive_paths,omitempty"`
+	StrictTemplates        bool              `yaml:"strict_templates" json:"strict_templates"`
+	BlockInlineEval        *bool             `yaml:"block_inline_eval,omitempty" json:"block_inline_eval,omitempty"`
+	RequireDeleteAppr      bool              `yaml:"require_delete_approval" json:"require_delete_approval"`
+	AllowAllEnvVars        bool              `yaml:"allow_all_env_vars,omitempty" json:"allow_all_env_vars,omitempty"`
+	PathRules              []PathRule        `yaml:"path_rules" json:"path_rules"`
+	HostPathRules          []PathRule        `yaml:"host_path_rules,omitempty" json:"host_path_rules,omitempty"`
+	AllowedTemplates       []CommandTemplate `yaml:"allowed_templates" json:"allowed_templates"`
+	AllowedEnvVars         []string          `yaml:"allowed_env_vars" json:"allowed_env_vars"`
+	AllowedPorts           []int             `yaml:"allowed_ports" json:"allowed_ports"`
+	AllowAllLocalPorts     bool              `yaml:"allow_all_local_ports" json:"allow_all_local_ports"`
+	LargeFileGuardBytes    int64             `yaml:"large_file_guard_bytes,omitempty" json:"large_file_guard_bytes,omitempty"`
+	LargeFileGuardExtBytes map[string]int64  `yaml:"large_file_guard_ext_bytes,omitempty" json:"large_file_guard_ext_bytes,omitempty"`
 	// AllowLANSources defaults to true when nil (LAN / RFC1918 / link-local /
 	// ULA / 100.64.0.0/10 overlay peers are accepted). Set false to require
 	// allowed_sources for every non-loopback client.
@@ -126,8 +129,10 @@ func DefaultConfig() Config {
 			"VIRTUAL_ENV", "PYTHONPATH", "PYTHONUSERBASE", "PIP_TARGET", "PIP_CACHE_DIR",
 			"NPM_CONFIG_PREFIX", "BUN_INSTALL", "CARGO_HOME", "GOPATH",
 		},
-		AllowAllLocalPorts: false,
-		AllowLANSources:    boolPtr(true),
+		AllowAllLocalPorts:     false,
+		AllowLANSources:        boolPtr(true),
+		LargeFileGuardBytes:    protocol.DefaultLargeFileGuardBytes,
+		LargeFileGuardExtBytes: protocol.DefaultLargeFileGuardExtBytes(),
 		Hooks: PluginHooks{
 			TimeoutMillis: 3000,
 		},
@@ -140,9 +145,19 @@ func LoadFile(filePath string) (Config, error) {
 		return Config{}, err
 	}
 	cfg := DefaultConfig()
+	defaultExt := cfg.LargeFileGuardExtBytes
+	cfg.LargeFileGuardExtBytes = nil
 	if err := yaml.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("parse policy yaml: %w", err)
 	}
+	mergedExt := make(map[string]int64, len(defaultExt)+len(cfg.LargeFileGuardExtBytes))
+	for k, v := range defaultExt {
+		mergedExt[k] = v
+	}
+	for k, v := range protocol.NormalizeExtGuardMap(cfg.LargeFileGuardExtBytes) {
+		mergedExt[k] = v
+	}
+	cfg.LargeFileGuardExtBytes = mergedExt
 	if _, err := parseSourceList(cfg.AllowedSources); err != nil {
 		return Config{}, fmt.Errorf("policy allowed_sources: %w", err)
 	}
@@ -172,6 +187,21 @@ func NewEngine(cfg Config, approver ApprovalFunc) *Engine {
 		extraSources: extraSources,
 		approver:     approver,
 	}
+}
+
+// AllowedPorts returns a sorted copy of configured localhost forward ports.
+func (e *Engine) AllowedPorts() []int {
+	if e == nil || len(e.cfg.AllowedPorts) == 0 {
+		return nil
+	}
+	out := append([]int(nil), e.cfg.AllowedPorts...)
+	sort.Ints(out)
+	return out
+}
+
+// AllowAllLocalPorts reports whether forwarding to any localhost TCP port is enabled.
+func (e *Engine) AllowAllLocalPorts() bool {
+	return e != nil && e.cfg.AllowAllLocalPorts
 }
 
 // NormalizeHostPaths rewrites literal HostRoot references (POSIX or Windows separators/casing)

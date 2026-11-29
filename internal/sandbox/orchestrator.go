@@ -11,6 +11,7 @@ import (
 
 	"github.com/devlink123/fuse-box/internal/bashproxy"
 	"github.com/devlink123/fuse-box/internal/fusefs"
+	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/transport"
 	"github.com/google/uuid"
 )
@@ -66,6 +67,7 @@ type OrchestratorConfig struct {
 	DisableAutoMountHostAgents bool
 	HostAgentBinds             []HostAgentBind
 	HostHomeDir                string
+	InjectAgentGuide           bool
 	// ReverseAcceptor (fusebox-sandbox --listen) makes the session wait for fusebox-agent connect
 	// instead of dialing ServerURL.
 	ReverseAcceptor transport.ConnAcceptor
@@ -78,6 +80,8 @@ type ManagedSession struct {
 	MountDir     string
 	ShortRunDir  string
 	KeepStateDir bool
+	SessionInfo  protocol.SessionInfo
+	AgentGuide   string
 	Ctrl         *fusefs.Controller
 	Mount        *fusefs.MountHandle
 	Instance     Instance
@@ -216,6 +220,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 
 	mergedBinds := append([]BindMount(nil), cfg.ExtraBinds...)
 	var agentPathDirs []string
+	hasMountedHostAgents := false
 	if !cfg.DisableAutoMountHostAgents || len(cfg.HostAgentBinds) > 0 {
 		agentBinds, binLinks, pathDirs, warns, err := ResolveHostAgentBinds(HostAgentResolveOptions{
 			AutoDiscover: !cfg.DisableAutoMountHostAgents,
@@ -239,6 +244,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		}
 		mergedBinds = append(mergedBinds, agentBinds...)
 		agentPathDirs = append(agentPathDirs, pathDirs...)
+		hasMountedHostAgents = len(agentBinds) > 0
 	}
 
 	ctrl := fusefs.NewController(fusefs.ControllerConfig{
@@ -257,6 +263,32 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 	if err := ctrl.Connect(ctx); err != nil {
 		cleanupEarly()
 		return nil, fmt.Errorf("connect tunnel: %w", err)
+	}
+
+	sessionInfo := BuildSessionInfo(cfg, resolvedDriver, ctrl.Capabilities())
+	if _, err := WriteSessionInfo(runDir, sessionInfo); err != nil {
+		_ = ctrl.Close()
+		cleanupEarly()
+		return nil, fmt.Errorf("stage session-info.json: %w", err)
+	}
+	agentGuideText := RenderAgentGuide(sessionInfo)
+	guideHostPath, err := WriteAgentGuide(stateDir, sessionInfo)
+	if err != nil {
+		_ = ctrl.Close()
+		cleanupEarly()
+		return nil, fmt.Errorf("stage AGENT_GUIDE.md: %w", err)
+	}
+	mergedBinds = append(mergedBinds, BindMount{
+		Host:     guideHostPath,
+		Guest:    DefaultGuestAgentGuidePath,
+		ReadOnly: true,
+	})
+	if cfg.InjectAgentGuide {
+		if err := InjectAgentGuidePointer(homeDir, sessionInfo); err != nil {
+			_ = ctrl.Close()
+			cleanupEarly()
+			return nil, fmt.Errorf("inject agent guide pointer: %w", err)
+		}
 	}
 
 	// Kiri/Docker/Podman bind-mount this FUSE directory into a container
@@ -296,7 +328,7 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		}
 	}
 	agentPrefixes := append([]string(nil), cfg.AIAgentPrefixes...)
-	if len(mergedBinds) > len(cfg.ExtraBinds) {
+	if hasMountedHostAgents {
 		hasDefault := false
 		for _, p := range agentPrefixes {
 			if cleanGuestSlash(p) == DefaultGuestAgentRoot {
@@ -406,10 +438,41 @@ func StartManagedSession(ctx context.Context, cfg OrchestratorConfig) (*ManagedS
 		MountDir:     mountDir,
 		ShortRunDir:  shortRunDir,
 		KeepStateDir: cfg.KeepStateDir,
+		SessionInfo:  sessionInfo,
+		AgentGuide:   agentGuideText,
 		Ctrl:         ctrl,
 		Mount:        mnt,
 		Instance:     inst,
 	}, nil
+}
+
+// FetchAgentGuide connects to fusebox-agent long enough to negotiate session capabilities,
+// renders AGENT_GUIDE.md without mounting FUSE or launching a sandbox container, and closes cleanly.
+func FetchAgentGuide(ctx context.Context, cfg OrchestratorConfig) (string, error) {
+	if cfg.SessionID == "" {
+		cfg.SessionID = "sess-" + uuid.NewString()[:8]
+	}
+	if cfg.GuestWorkspace == "" {
+		cfg.GuestWorkspace = "/workspace"
+	}
+	_, resolvedDriver, err := SelectDriverWithSocket(cfg.DriverName, cfg.OCIRuntime, cfg.OCISocket)
+	if err != nil {
+		return "", err
+	}
+	ctrl := fusefs.NewController(fusefs.ControllerConfig{
+		ServerURL:      cfg.ServerURL,
+		AuthToken:      cfg.AuthToken,
+		SessionID:      cfg.SessionID,
+		WorkspaceMount: cfg.GuestWorkspace,
+		SimulatedRTT:   cfg.SimulatedRTT,
+		Acceptor:       cfg.ReverseAcceptor,
+	})
+	if err := ctrl.Connect(ctx); err != nil {
+		return "", fmt.Errorf("connect tunnel: %w", err)
+	}
+	info := BuildSessionInfo(cfg, resolvedDriver, ctrl.Capabilities())
+	_ = ctrl.Close()
+	return RenderAgentGuide(info), nil
 }
 
 func (m *ManagedSession) Close() error {

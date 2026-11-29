@@ -151,19 +151,21 @@ func main() {
 	}
 
 	ag, err := agent.New(agent.Config{
-		ListenAddr:            listen,
-		AuthToken:             *token,
-		AllowInsecureNoToken:  allowInsecureNoToken,
-		Mapper:                mapper,
-		Policy:                polEngine,
-		Auditor:               auditor,
-		FilterSystemFiles:     *filterSys,
-		IsolateSessionHome:    &isolateHome,
-		AllowGlobalPkgInstall: polCfg.ExecVenue.AllowGlobalPkgInstall,
-		ExecVenue:             &polCfg.ExecVenue,
-		EnableWatcher:         true,
-		SimulatedRTT:          *simRTT,
-		AuditReads:            auditReads,
+		ListenAddr:             listen,
+		AuthToken:              *token,
+		AllowInsecureNoToken:   allowInsecureNoToken,
+		Mapper:                 mapper,
+		Policy:                 polEngine,
+		Auditor:                auditor,
+		FilterSystemFiles:      *filterSys,
+		IsolateSessionHome:     &isolateHome,
+		AllowGlobalPkgInstall:  polCfg.ExecVenue.AllowGlobalPkgInstall,
+		ExecVenue:              &polCfg.ExecVenue,
+		LargeFileGuardBytes:    polCfg.LargeFileGuardBytes,
+		LargeFileGuardExtBytes: polCfg.LargeFileGuardExtBytes,
+		EnableWatcher:          true,
+		SimulatedRTT:           *simRTT,
+		AuditReads:             auditReads,
 	})
 	if err != nil {
 		log.Fatalf("agent init failed: %v", err)

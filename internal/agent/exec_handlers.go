@@ -185,11 +185,38 @@ func (a *Agent) assembleExecEnv(sess *sessionState, callerEnv map[string]string)
 		setEnv(k, v)
 	}
 
+	// When VIRTUAL_ENV points strictly inside the confined HostRoot workspace, prepend its host
+	// bin/Scripts directory to PATH so direct argv execution resolves virtualenv tools on both
+	// Windows (.venv\Scripts) and POSIX (.venv/bin). Paths escaping HostRoot are ignored.
+	venvInWorkspace := false
+	if venvDir, hasVenv := hasEnv("VIRTUAL_ENV"); hasVenv && strings.TrimSpace(venvDir) != "" {
+		if isConfinedUnderHostRoot(venvDir, a.cfg.Mapper.HostRoot()) {
+			venvInWorkspace = true
+			venvBin := resolveHostVenvBinDir(venvDir)
+			if venvBin != "" && isConfinedUnderHostRoot(venvBin, a.cfg.Mapper.HostRoot()) {
+				curPath, _ := hasEnv("PATH")
+				if curPath == "" {
+					setEnv("PATH", venvBin)
+				} else if !pathStartsWithDir(curPath, venvBin) {
+					setEnv("PATH", venvBin+string(os.PathListSeparator)+curPath)
+				}
+			}
+		} else {
+			// Drop untrusted VIRTUAL_ENV escaping HostRoot so it cannot bypass PIP_REQUIRE_VIRTUALENV.
+			delete(merged, "VIRTUAL_ENV")
+			if runtime.GOOS == "windows" {
+				if actual, ok := canonical["VIRTUAL_ENV"]; ok {
+					delete(merged, actual)
+					delete(canonical, "VIRTUAL_ENV")
+				}
+			}
+		}
+	}
+
 	if !a.cfg.AllowGlobalPkgInstall {
-		_, hasVenv := hasEnv("VIRTUAL_ENV")
 		pipTarget, hasPipTarget := hasEnv("PIP_TARGET")
-		targetInWorkspace := hasPipTarget && strings.HasPrefix(strings.ToLower(pipTarget), strings.ToLower(a.cfg.Mapper.HostRoot()))
-		if !hasVenv && !targetInWorkspace {
+		targetInWorkspace := hasPipTarget && isConfinedUnderHostRoot(pipTarget, a.cfg.Mapper.HostRoot())
+		if !venvInWorkspace && !targetInWorkspace {
 			setEnv("PIP_REQUIRE_VIRTUALENV", "1")
 		}
 		if _, hasPipCache := hasEnv("PIP_CACHE_DIR"); !hasPipCache && sessHome != "" {
@@ -206,6 +233,128 @@ func (a *Agent) assembleExecEnv(sess *sessionState, callerEnv map[string]string)
 		out = append(out, k+"="+v)
 	}
 	return out, nil
+}
+
+func resolveHostVenvBinDir(venvDir string) string {
+	venvDir = filepath.Clean(venvDir)
+	if runtime.GOOS == "windows" {
+		scripts := filepath.Join(venvDir, "Scripts")
+		if st, err := os.Stat(scripts); err == nil && st.IsDir() {
+			return scripts
+		}
+		bin := filepath.Join(venvDir, "bin")
+		if st, err := os.Stat(bin); err == nil && st.IsDir() {
+			return bin
+		}
+		return scripts
+	}
+	bin := filepath.Join(venvDir, "bin")
+	if st, err := os.Stat(bin); err == nil && st.IsDir() {
+		return bin
+	}
+	scripts := filepath.Join(venvDir, "Scripts")
+	if st, err := os.Stat(scripts); err == nil && st.IsDir() {
+		return scripts
+	}
+	return bin
+}
+
+func pathStartsWithDir(pathVal, dir string) bool {
+	parts := filepath.SplitList(pathVal)
+	if len(parts) == 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(parts[0]), filepath.Clean(dir))
+	}
+	return filepath.Clean(parts[0]) == filepath.Clean(dir)
+}
+
+// isConfinedUnderHostRoot returns true only when candidate resolves strictly inside hostRoot
+// (after cleaning and, when existing on disk, symlink evaluation).
+func isConfinedUnderHostRoot(candidate, hostRoot string) bool {
+	if strings.TrimSpace(candidate) == "" || strings.TrimSpace(hostRoot) == "" {
+		return false
+	}
+	absRoot, err := filepath.Abs(hostRoot)
+	if err != nil {
+		return false
+	}
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return false
+	}
+	if evalRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = evalRoot
+	}
+	if evalCand, err := filepath.EvalSymlinks(absCand); err == nil {
+		absCand = evalCand
+	}
+	if runtime.GOOS == "windows" {
+		absRoot = strings.ToLower(absRoot)
+		absCand = strings.ToLower(absCand)
+	}
+	rel, err := filepath.Rel(absRoot, absCand)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+// resolveArgvInVenv resolves a bare executable name in execArgv[0] against VIRTUAL_ENV's host
+// bin/Scripts directory (confined strictly inside hostRoot) so direct argv execution (`shell="none"`)
+// uses the virtualenv binary even when Go's os/exec LookPath inspects the parent process PATH.
+func resolveArgvInVenv(execEnv []string, argv []string, hostRoot string) []string {
+	if len(argv) == 0 || strings.ContainsAny(argv[0], `/\`) {
+		return argv
+	}
+	var venvDir string
+	for _, kv := range execEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if (runtime.GOOS == "windows" && strings.EqualFold(k, "VIRTUAL_ENV")) || k == "VIRTUAL_ENV" {
+			venvDir = strings.TrimSpace(v)
+			break
+		}
+	}
+	if venvDir == "" || !isConfinedUnderHostRoot(venvDir, hostRoot) {
+		return argv
+	}
+	binDir := resolveHostVenvBinDir(venvDir)
+	if !isConfinedUnderHostRoot(binDir, hostRoot) {
+		return argv
+	}
+	candidates := []string{argv[0]}
+	if runtime.GOOS == "windows" {
+		lower := strings.ToLower(argv[0])
+		if lower == "python3" {
+			candidates = append(candidates, "python.exe", "python3.exe")
+		} else if lower == "pip3" {
+			candidates = append(candidates, "pip.exe", "pip3.exe")
+		}
+		if !strings.HasSuffix(lower, ".exe") && !strings.HasSuffix(lower, ".cmd") && !strings.HasSuffix(lower, ".bat") {
+			candidates = append(candidates, argv[0]+".exe", argv[0]+".cmd", argv[0]+".bat")
+		}
+	}
+	for _, cand := range candidates {
+		full := filepath.Join(binDir, cand)
+		st, err := os.Stat(full)
+		if err != nil || st.IsDir() || !isConfinedUnderHostRoot(full, hostRoot) {
+			continue
+		}
+		if runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
+			continue
+		}
+		out := append([]string(nil), argv...)
+		out[0] = full
+		return out
+	}
+	return argv
 }
 
 func isWorkspaceBoundaryBefore(ch byte) bool {
@@ -415,6 +564,9 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		a.recordAudit(sess.id, "exec", "exec.start", normCwd, rewrittenCmd, envErr, time.Since(start))
 		return nil, envErr
 	}
+	if len(execArgv) > 0 && strings.EqualFold(strings.TrimSpace(req.Shell), "none") {
+		execArgv = resolveArgvInVenv(execEnv, execArgv, a.cfg.Mapper.HostRoot())
+	}
 
 	execID := a.nextExec()
 	mp := &managedProc{
@@ -423,6 +575,8 @@ func (a *Agent) handleExecStart(ctx context.Context, sess *sessionState, env *pr
 		sessionID: sess.id,
 		command:   rewrittenCmd,
 		cwd:       normCwd,
+		stdoutBuf: newRingBuffer(protocol.DefaultExecLogRingBytes),
+		stderrBuf: newRingBuffer(protocol.DefaultExecLogRingBytes),
 		running:   true,
 		doneCh:    make(chan struct{}),
 	}
@@ -661,7 +815,11 @@ func (p *managedProc) terminate(sig string, tree bool) error {
 
 func (a *Agent) pumpExecStream(sess *sessionState, mp *managedProc, streamName string, r io.Reader, seq *uint64, done chan<- struct{}) {
 	defer func() { done <- struct{}{} }()
-	a.pumpStream(r, func(data []byte, truncated bool) {
+	ring := mp.stdoutBuf
+	if streamName == "stderr" {
+		ring = mp.stderrBuf
+	}
+	a.pumpStreamWithRing(r, ring, func(data []byte, truncated bool) {
 		sess.mu.Lock()
 		peer := sess.peer
 		sess.mu.Unlock()
@@ -680,6 +838,12 @@ func (a *Agent) pumpExecStream(sess *sessionState, mp *managedProc, streamName s
 // pumpStream reads r until EOF/error, enforcing the output cap, scrubbing secrets, and sanitizing UTF-8.
 // Incomplete multi-byte sequences at a read boundary are carried into the next chunk.
 func (a *Agent) pumpStream(r io.Reader, emit func(data []byte, truncated bool)) {
+	a.pumpStreamWithRing(r, nil, emit)
+}
+
+// pumpStreamWithRing streams output up to MaxExecOutputBytes while continuing to feed the latest
+// scrubbed output into ring (when non-nil) so long-running background processes keep fresh logs.
+func (a *Agent) pumpStreamWithRing(r io.Reader, ring *ringBuffer, emit func(data []byte, truncated bool)) {
 	buf := make([]byte, 16*1024)
 	totalSent := 0
 	capped := false
@@ -687,35 +851,57 @@ func (a *Agent) pumpStream(r io.Reader, emit func(data []byte, truncated bool)) 
 
 	for {
 		n, err := r.Read(buf)
-		if n > 0 && !capped {
+		if n > 0 {
 			chunk := buf[:n]
-			truncated := false
-			if totalSent+len(chunk) > a.cfg.MaxExecOutputBytes {
-				remain := a.cfg.MaxExecOutputBytes - totalSent
-				if remain < 0 {
-					remain = 0
+			if capped {
+				if ring != nil {
+					data := make([]byte, 0, len(carry)+len(chunk))
+					data = append(append(data, carry...), chunk...)
+					carry = nil
+					data, carry = splitIncompleteUTF8(data)
+					if len(data) > 0 {
+						ring.Write(sanitizeUTF8(a.cfg.Auditor.ScrubBytes(data)))
+					}
 				}
-				chunk = append([]byte(nil), chunk[:remain]...)
-				chunk = append(chunk, []byte("\n[fusebox: output truncated after reaching cap]\n")...)
-				truncated = true
-				capped = true
 			} else {
-				totalSent += len(chunk)
-			}
+				truncated := false
+				if totalSent+len(chunk) > a.cfg.MaxExecOutputBytes {
+					remain := a.cfg.MaxExecOutputBytes - totalSent
+					if remain < 0 {
+						remain = 0
+					}
+					chunk = append([]byte(nil), chunk[:remain]...)
+					chunk = append(chunk, []byte("\n[fusebox: output truncated after reaching cap]\n")...)
+					truncated = true
+					capped = true
+				} else {
+					totalSent += len(chunk)
+				}
 
-			data := make([]byte, 0, len(carry)+len(chunk))
-			data = append(append(data, carry...), chunk...)
-			carry = nil
-			if !truncated {
-				data, carry = splitIncompleteUTF8(data)
-			}
-			if len(data) > 0 {
-				emit(sanitizeUTF8(a.cfg.Auditor.ScrubBytes(data)), truncated)
+				data := make([]byte, 0, len(carry)+len(chunk))
+				data = append(append(data, carry...), chunk...)
+				carry = nil
+				if !truncated {
+					data, carry = splitIncompleteUTF8(data)
+				}
+				if len(data) > 0 {
+					scrubbed := sanitizeUTF8(a.cfg.Auditor.ScrubBytes(data))
+					if ring != nil {
+						ring.Write(scrubbed)
+					}
+					emit(scrubbed, truncated)
+				}
 			}
 		}
 		if err != nil {
 			if len(carry) > 0 {
-				emit(sanitizeUTF8(a.cfg.Auditor.ScrubBytes(carry)), false)
+				scrubbed := sanitizeUTF8(a.cfg.Auditor.ScrubBytes(carry))
+				if ring != nil {
+					ring.Write(scrubbed)
+				}
+				if !capped {
+					emit(scrubbed, false)
+				}
 			}
 			return
 		}
@@ -756,6 +942,66 @@ func (a *Agent) handleExecStatus(_ context.Context, sess *sessionState, env *pro
 		Cwd:         mp.cwd,
 	}
 	a.recordAuditDetailed(sess.id, "exec", "exec.status", mp.cwd, mp.command, fmt.Sprintf("running=%v", running), 0, nil, time.Since(start))
+	return resp, nil
+}
+
+func (a *Agent) handleExecLogs(_ context.Context, sess *sessionState, env *protocol.Envelope) (any, error) {
+	start := time.Now()
+	req, err := decodeParams[protocol.ExecLogsRequest](env.Params)
+	if err != nil {
+		return nil, err
+	}
+
+	sess.mu.Lock()
+	var mp *managedProc
+	if req.ExecID != "" {
+		mp = sess.procs[req.ExecID]
+	}
+	if mp == nil && req.HostPID > 0 {
+		for _, cand := range sess.procs {
+			if cand.pid == req.HostPID {
+				mp = cand
+				break
+			}
+		}
+	}
+	sess.mu.Unlock()
+
+	if mp == nil {
+		return protocol.ExecLogsResponse{Found: false}, nil
+	}
+
+	mp.mu.Lock()
+	running := mp.running
+	exitCode := mp.exitCode
+	mp.mu.Unlock()
+
+	stream := strings.ToLower(strings.TrimSpace(req.Stream))
+	var (
+		outBytes, errBytes []byte
+		outTrunc, errTrunc bool
+	)
+	if stream == "" || stream == "both" || stream == "stdout" {
+		outBytes, outTrunc = mp.stdoutBuf.Tail(req.TailBytes)
+	}
+	if stream == "" || stream == "both" || stream == "stderr" {
+		errBytes, errTrunc = mp.stderrBuf.Tail(req.TailBytes)
+	}
+
+	resp := protocol.ExecLogsResponse{
+		Found:           true,
+		ExecID:          mp.execID,
+		HostPID:         mp.pid,
+		Running:         running,
+		ExitCode:        exitCode,
+		Command:         a.cfg.Auditor.ScrubString(mp.command),
+		Cwd:             mp.cwd,
+		Stdout:          outBytes,
+		Stderr:          errBytes,
+		StdoutTruncated: outTrunc,
+		StderrTruncated: errTrunc,
+	}
+	a.recordAuditDetailed(sess.id, "exec", "exec.logs", mp.cwd, mp.command, fmt.Sprintf("running=%v", running), int64(len(outBytes)+len(errBytes)), nil, time.Since(start))
 	return resp, nil
 }
 

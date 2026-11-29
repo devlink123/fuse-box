@@ -22,26 +22,27 @@ import (
 )
 
 type Config struct {
-	ListenAddr            string
-	AuthToken             string
-	AllowInsecureNoToken  bool
-	DeviceID              string
-	Mapper                *pathmap.Mapper
-	Policy                PolicyChecker
-	Auditor               AuditRecorder
-	FixedEnv              map[string]string
-	PassHostEnvKeys       []string
-	FilterSystemFiles     bool
-	IsolateSessionHome    *bool
-	SessionHomeBaseDir    string
-	AllowGlobalPkgInstall bool
-	ExecVenue             *protocol.ExecVenueConfig
-	MaxChunkBytes         int
-	SmallFileMaxBytes     int
-	LargeFileGuardBytes   int64
-	MaxExecOutputBytes    int
-	EnableWatcher         bool
-	SimulatedRTT          time.Duration
+	ListenAddr             string
+	AuthToken              string
+	AllowInsecureNoToken   bool
+	DeviceID               string
+	Mapper                 *pathmap.Mapper
+	Policy                 PolicyChecker
+	Auditor                AuditRecorder
+	FixedEnv               map[string]string
+	PassHostEnvKeys        []string
+	FilterSystemFiles      bool
+	IsolateSessionHome     *bool
+	SessionHomeBaseDir     string
+	AllowGlobalPkgInstall  bool
+	ExecVenue              *protocol.ExecVenueConfig
+	MaxChunkBytes          int
+	SmallFileMaxBytes      int
+	LargeFileGuardBytes    int64
+	LargeFileGuardExtBytes map[string]int64
+	MaxExecOutputBytes     int
+	EnableWatcher          bool
+	SimulatedRTT           time.Duration
 	// AuditReads gates read/stat/list FS audit rows when false; denials are still audited.
 	AuditReads *bool
 }
@@ -71,6 +72,8 @@ type managedProc struct {
 	guard       *procGuard // Windows Job Object; nil on Unix or when job assignment failed
 	pty         ptySession // nil in pipe mode
 	stdin       io.WriteCloser
+	stdoutBuf   *ringBuffer
+	stderrBuf   *ringBuffer
 	startedAtNs int64
 
 	mu          sync.Mutex
@@ -148,6 +151,11 @@ func New(cfg Config) (*Agent, error) {
 	}
 	if cfg.LargeFileGuardBytes <= 0 {
 		cfg.LargeFileGuardBytes = protocol.DefaultLargeFileGuardBytes
+	}
+	if cfg.LargeFileGuardExtBytes == nil {
+		cfg.LargeFileGuardExtBytes = protocol.DefaultLargeFileGuardExtBytes()
+	} else {
+		cfg.LargeFileGuardExtBytes = protocol.NormalizeExtGuardMap(cfg.LargeFileGuardExtBytes)
 	}
 	if cfg.MaxExecOutputBytes <= 0 {
 		cfg.MaxExecOutputBytes = protocol.DefaultMaxExecOutputBytes
@@ -360,21 +368,33 @@ func (a *Agent) ensureSessionDirs(s *sessionState) (homeDir, tmpDir string, err 
 	return homeDir, tmpDir, nil
 }
 
+type portPolicyReporter interface {
+	AllowedPorts() []int
+	AllowAllLocalPorts() bool
+}
+
 func (a *Agent) capabilities() protocol.Capabilities {
-	return protocol.Capabilities{
-		ProtocolVersion:     protocol.Version,
-		HostOS:              collectHostMetrics(a.cfg.Mapper.HostRoot()).HostOS,
-		HostArch:            collectHostMetrics(a.cfg.Mapper.HostRoot()).HostArch,
-		CaseSensitive:       a.cfg.Mapper.CaseSensitive(),
-		WindowsSemantics:    a.cfg.Mapper.WindowsSemantics(),
-		MaxChunkBytes:       a.cfg.MaxChunkBytes,
-		SmallFileMaxBytes:   a.cfg.SmallFileMaxBytes,
-		LargeFileGuardBytes: a.cfg.LargeFileGuardBytes,
-		MaxExecOutputBytes:  a.cfg.MaxExecOutputBytes,
-		SupportedShells:     supportedHostShells(),
-		SupportsPTY:         ptySupported(),
-		ExecVenue:           a.cfg.ExecVenue,
+	m := collectHostMetrics(a.cfg.Mapper.HostRoot())
+	caps := protocol.Capabilities{
+		ProtocolVersion:        protocol.Version,
+		HostOS:                 m.HostOS,
+		HostArch:               m.HostArch,
+		CaseSensitive:          a.cfg.Mapper.CaseSensitive(),
+		WindowsSemantics:       a.cfg.Mapper.WindowsSemantics(),
+		MaxChunkBytes:          a.cfg.MaxChunkBytes,
+		SmallFileMaxBytes:      a.cfg.SmallFileMaxBytes,
+		LargeFileGuardBytes:    a.cfg.LargeFileGuardBytes,
+		LargeFileGuardExtBytes: a.cfg.LargeFileGuardExtBytes,
+		MaxExecOutputBytes:     a.cfg.MaxExecOutputBytes,
+		SupportedShells:        supportedHostShells(),
+		SupportsPTY:            ptySupported(),
+		ExecVenue:              a.cfg.ExecVenue,
 	}
+	if pr, ok := a.cfg.Policy.(portPolicyReporter); ok {
+		caps.AllowedPorts = pr.AllowedPorts()
+		caps.AllowAllLocalPorts = pr.AllowAllLocalPorts()
+	}
+	return caps
 }
 
 func (a *Agent) lookupIdem(s *sessionState, key string) (any, bool) {
@@ -543,6 +563,8 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		return a.handleExecStart(ctx, sess, env)
 	case protocol.MethodExecStatus:
 		return a.handleExecStatus(ctx, sess, env)
+	case protocol.MethodExecLogs:
+		return a.handleExecLogs(ctx, sess, env)
 	case protocol.MethodExecStdin:
 		return a.handleExecStdin(ctx, sess, env)
 	case protocol.MethodExecSignal:

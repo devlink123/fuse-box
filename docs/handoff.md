@@ -141,27 +141,18 @@ The following candidate enhancements address remaining cross-network, container-
 1. **OCI (`kiri`/`docker`/`podman`) `--forward` & Built-in Allowlisted AI API Proxy under `--oci-network none`**:
    - Production/daily usage targets `kiri`, `docker`, and `podman` (`namespace` is primarily for automated testing/CI with fixed `CLONE_NEWNET` no-egress isolation). Currently only `NamespaceDriver` implements `SandboxNetListener` (`SCM_RIGHTS` FD injection into `CLONE_NEWNET`).
    - *Design*: reuse the already-mounted `/opt/fusebox/run` Unix socket directory to expose an allowlisted TCP/HTTP-proxy forwarder (paired with a tiny read-only in-container helper in `/opt/fusebox/shims`), plus an optional built-in sandbox-external AI API allowlist proxy (which can inject API keys outside the sandbox), enabling `--forward` and AI API access inside `--oci-network none` Kiri/Docker containers without extra Linux capabilities or unrestricted internet egress.
-2. **Cross-OS Shell & Virtualenv Friction (Linux Sandbox -> Windows `fusebox-agent.exe`)**:
-   - Auto-translate common `source .venv/bin/activate && <cmd>` / `. .venv/bin/activate && <cmd>` patterns into `VIRTUAL_ENV=/workspace/.venv` + host `.venv\Scripts` (Windows) / `.venv/bin` (POSIX) `PATH` prepend so direct `shell="none"` execution works even without Git Bash.
-   - Stage a secret-free, read-only `/opt/fusebox/run/session-info.json` (exposing `host_os`, `supported_shells`, `large_file_guard_bytes`, `allowed_ports`, `phase`) so shims and prompt generators adapt automatically.
-3. **Background Process Observability**:
-   - Keep a small bounded output ring buffer (e.g. 64 KiB) per `managedProc` on `fusebox-agent`, expose `exec.logs` (or extend `exec.status`), and provide a lightweight `fusebox-logs <vpid>` shim for inspecting background dev servers (`npm run dev &`).
-4. **Large File (`EFBIG`) Ergonomics**:
-   - Allow configurable per-extension `large_file_guard_bytes` (e.g., higher cap for image attachments `.png`/`.jpg` while keeping 1 MiB for giant logs/binaries).
-5. **`NamespaceDriver` Resource Quotas & Rootless Preflight**:
-   - Apply cgroupv2 limits (`memory.max`, `cpu.max`, `pids.max`) when delegated cgroupv2 write access is available, and add a clear preflight check for rootless WSL2 remount limitations.
+2. **Cross-OS Shell & Virtualenv Friction (Linux Sandbox -> Windows `fusebox-agent.exe`) — DONE**:
+   - Auto-translates `source .venv/bin/activate && <cmd>` / `. .venv/bin/activate && <cmd>` into `VIRTUAL_ENV=/workspace/.venv` + host `.venv\Scripts` / `.venv/bin` `PATH` prepend and direct `argv` executable resolution (`internal/bashproxy/venv.go`, `internal/agent/exec_handlers.go`).
+   - Stages secret-free, read-only `/opt/fusebox/run/session-info.json` (`internal/sandbox/agent_guide.go`).
+3. **Background Process Observability — DONE**:
+   - 64 KiB per-stream scrubbed ring buffer per `managedProc` (`internal/agent/ringbuf.go`), `exec.logs` RPC + `ctrl.sock` `exec_logs`, and `fusebox-logs [<vpid|exec_id>] [--tail N] [--stdout|--stderr]` shim (`internal/bashproxy/logs.go`).
+4. **Large File (`EFBIG`) Ergonomics — DONE**:
+   - Configurable per-extension `large_file_guard_ext_bytes` (`policy.yaml`, `Capabilities`, `protocol.LargeFileLimitForPath`; default `10 MiB` for `.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.pdf`, `1 MiB` base).
+5. **`NamespaceDriver` Resource Quotas & Rootless Preflight — DONE**:
+   - Applies delegated cgroupv2 limits (`memory.max`, `cpu.max`, `pids.max`) when writable and adds explicit rootless WSL2 remount preflight (`internal/sandbox/cgroup_linux.go`).
 
-### 5.3 Dynamic AI Agent System Prompt & Workaround Guide (`/opt/fusebox/AGENT_GUIDE.md`)
-Generate a compact, capability-aware guide at session start (staged `:ro` at `/opt/fusebox/AGENT_GUIDE.md`, with an opt-in `--inject-agent-guide` / `--print-agent-prompt` hook for `/home/sandbox/.claude/CLAUDE.md` or `--append-system-prompt`):
-- **Workspace mental model**: `/workspace` is the user's real PC repo via FUSE; native `Read`/`Edit`/`Write`/`Glob`/`Grep`/`Bash` work directly (never attempt `ssh` to reach the workspace).
-- **Error-to-workaround cheat sheet**:
-  - `EFBIG` (>1 MiB): do not slurp over FUSE; use pushed-down `rg`, `head`/`tail`, or a short `python3` slice script.
-  - `ESTALE`: file changed on the user's PC since last read; re-read before re-editing.
-  - `exit 126` (`mixes /workspace with /tmp`): move temp/patch files into `/workspace/.fusebox-tmp` or transfer via `cp`/`cat`.
-  - `PIP_REQUIRE_VIRTUALENV=1` or blocked `pip --user` / `npm -g`: install into project `.venv` / local `node_modules` (or use `--phase setup` for container-side tools).
-  - `EACCES` on hardware tools (`openocd`, `esptool.py`, `dfu-util`): requires operator approval; ask the user instead of retrying in a loop.
-  - Windows host (`host_os == "windows"`): avoid `/proc/*` and POSIX FIFOs in pushed-down commands, prefer direct tool calls (`python3 -m pytest`, `git ...`) over bash-only syntax when Git Bash is unavailable, and use `pwsh` for Windows-native inspection.
-- **Process scope**: `ps` and `kill <vpid>` operate strictly on processes started by the current session.
+### 5.3 Dynamic AI Agent System Prompt & Workaround Guide (`/opt/fusebox/AGENT_GUIDE.md`) — DONE
+- Dynamically generated from `SessionInfo` and bind-mounted `:ro` at `/opt/fusebox/AGENT_GUIDE.md`, with opt-in `--inject-agent-guide` (appends compact pointer to session-private `/home/sandbox/.claude/CLAUDE.md`) and `--print-agent-prompt`.
 
 ### 5.4 Suggested Skills for Next Session
 - `grilling` (align reverse-connect & OCI Unix-socket forwarding design decisions before coding)

@@ -334,6 +334,7 @@ func isReadOnlyMethod(method string) bool {
 		protocol.MethodFSReadAll,
 		protocol.MethodFSReadLink,
 		protocol.MethodExecStatus,
+		protocol.MethodExecLogs,
 		protocol.MethodExecList:
 		return true
 	default:

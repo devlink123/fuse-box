@@ -79,6 +79,7 @@ const (
 
 	MethodExecStart  = "exec.start"
 	MethodExecStatus = "exec.status"
+	MethodExecLogs   = "exec.logs"
 	MethodExecStdin  = "exec.stdin"
 	MethodExecSignal = "exec.signal"
 	MethodExecList   = "exec.list"
@@ -179,18 +180,43 @@ type ExecVenueConfig struct {
 }
 
 type Capabilities struct {
-	ProtocolVersion     string           `json:"protocol_version"`
-	HostOS              string           `json:"host_os"`
-	HostArch            string           `json:"host_arch"`
-	CaseSensitive       bool             `json:"case_sensitive"`
-	WindowsSemantics    bool             `json:"windows_semantics"`
-	MaxChunkBytes       int              `json:"max_chunk_bytes"`
-	SmallFileMaxBytes   int              `json:"small_file_max_bytes"`
-	LargeFileGuardBytes int64            `json:"large_file_guard_bytes"`
-	MaxExecOutputBytes  int              `json:"max_exec_output_bytes"`
-	SupportedShells     []string         `json:"supported_shells"`
-	SupportsPTY         bool             `json:"supports_pty,omitempty"`
-	ExecVenue           *ExecVenueConfig `json:"exec_venue,omitempty"`
+	ProtocolVersion        string           `json:"protocol_version"`
+	HostOS                 string           `json:"host_os"`
+	HostArch               string           `json:"host_arch"`
+	CaseSensitive          bool             `json:"case_sensitive"`
+	WindowsSemantics       bool             `json:"windows_semantics"`
+	MaxChunkBytes          int              `json:"max_chunk_bytes"`
+	SmallFileMaxBytes      int              `json:"small_file_max_bytes"`
+	LargeFileGuardBytes    int64            `json:"large_file_guard_bytes"`
+	LargeFileGuardExtBytes map[string]int64 `json:"large_file_guard_ext_bytes,omitempty"`
+	MaxExecOutputBytes     int              `json:"max_exec_output_bytes"`
+	SupportedShells        []string         `json:"supported_shells"`
+	SupportsPTY            bool             `json:"supports_pty,omitempty"`
+	AllowedPorts           []int            `json:"allowed_ports,omitempty"`
+	AllowAllLocalPorts     bool             `json:"allow_all_local_ports,omitempty"`
+	ExecVenue              *ExecVenueConfig `json:"exec_venue,omitempty"`
+}
+
+// SessionInfo is staged read-only (secret-free) at /opt/fusebox/run/session-info.json
+// so shims and AI agent prompt generators can adapt to host capabilities automatically.
+type SessionInfo struct {
+	SessionID              string           `json:"session_id"`
+	Driver                 string           `json:"driver,omitempty"`
+	OCINetwork             string           `json:"oci_network,omitempty"`
+	WorkspaceMount         string           `json:"workspace_mount"`
+	HostOS                 string           `json:"host_os"`
+	HostArch               string           `json:"host_arch"`
+	WindowsSemantics       bool             `json:"windows_semantics"`
+	CaseSensitive          bool             `json:"case_sensitive"`
+	SupportedShells        []string         `json:"supported_shells"`
+	SupportsPTY            bool             `json:"supports_pty"`
+	LargeFileGuardBytes    int64            `json:"large_file_guard_bytes"`
+	LargeFileGuardExtBytes map[string]int64 `json:"large_file_guard_ext_bytes,omitempty"`
+	AllowedPorts           []int            `json:"allowed_ports,omitempty"`
+	AllowAllLocalPorts     bool             `json:"allow_all_local_ports,omitempty"`
+	ForwardedPorts         []string         `json:"forwarded_ports,omitempty"`
+	Phase                  string           `json:"phase"`
+	AgentGuidePath         string           `json:"agent_guide_path,omitempty"`
 }
 
 type HostMetrics struct {
@@ -469,6 +495,27 @@ type ExecStatusResponse struct {
 	StartedAtNs int64  `json:"started_at_ns,omitempty"`
 	Command     string `json:"command,omitempty"`
 	Cwd         string `json:"cwd,omitempty"`
+}
+
+type ExecLogsRequest struct {
+	ExecID    string `json:"exec_id,omitempty"`
+	HostPID   int    `json:"host_pid,omitempty"`
+	TailBytes int    `json:"tail_bytes,omitempty"`
+	Stream    string `json:"stream,omitempty"` // "", "both", "stdout", "stderr"
+}
+
+type ExecLogsResponse struct {
+	Found           bool   `json:"found"`
+	ExecID          string `json:"exec_id,omitempty"`
+	HostPID         int    `json:"host_pid,omitempty"`
+	Running         bool   `json:"running"`
+	ExitCode        int    `json:"exit_code"`
+	Command         string `json:"command,omitempty"`
+	Cwd             string `json:"cwd,omitempty"`
+	Stdout          []byte `json:"stdout,omitempty"`
+	Stderr          []byte `json:"stderr,omitempty"`
+	StdoutTruncated bool   `json:"stdout_truncated,omitempty"`
+	StderrTruncated bool   `json:"stderr_truncated,omitempty"`
 }
 
 type ExecStdinRequest struct {

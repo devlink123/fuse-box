@@ -380,10 +380,7 @@ func (n *remoteNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uin
 		if smallMax <= 0 {
 			smallMax = protocol.DefaultSmallFileMaxBytes
 		}
-		largeGuard := caps.LargeFileGuardBytes
-		if largeGuard <= 0 {
-			largeGuard = protocol.DefaultLargeFileGuardBytes
-		}
+		largeGuard := protocol.LargeFileLimitForPath(caps.LargeFileGuardBytes, caps.LargeFileGuardExtBytes, vp)
 
 		var resp protocol.OpenReadResponse
 		err := n.ctrl.Client().Call(ctx, n.ctrl.SessionID(), "", protocol.MethodFSOpenRead, protocol.OpenReadRequest{

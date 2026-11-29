@@ -16,7 +16,7 @@ var DefaultShimNames = []string{
 	"openocd", "xsdb", "vivado", "dfu-util", "pyocd", "esptool", "esptool.py",
 	"pwsh", "powershell",
 	"uname", "ps", "kill", "df", "free", "nproc", "hostname", "whoami", "id", "date",
-	"top", "htop",
+	"top", "htop", "fusebox-logs",
 }
 
 // PopulateShimDir creates symlinks to proxyBashBinary for all DefaultShimNames inside shimDir.

@@ -58,6 +58,15 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
+	if opts.PrintAgentPrompt {
+		guide, err := sandbox.FetchAgentGuide(ctx, cfg)
+		if err != nil {
+			log.Fatalf("fetch agent prompt failed: %v", err)
+		}
+		_, _ = os.Stdout.WriteString(guide)
+		return
+	}
+
 	sess, err := sandbox.StartManagedSession(ctx, cfg)
 	if err != nil {
 		log.Fatalf("start sandbox session failed: %v", err)
