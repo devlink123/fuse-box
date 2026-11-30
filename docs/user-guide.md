@@ -231,12 +231,50 @@ Use `connect` when the PC is behind NAT or a firewall (including WSL2 NAT mode) 
 
 | Flag | Default | Description |
 |---|---|---|
-| `--server` | `$FUSEBOX_SERVER` | Sandbox reverse endpoint printed by `fusebox-sandbox --listen`, e.g. `wss://<vps>:8765/v1/reverse`. |
-| `--server-fingerprint` | `$FUSEBOX_SERVER_FINGERPRINT` | Pin the sandbox leaf TLS certificate SHA-256 (`sha256:<hex>`, printed by `fusebox-sandbox --listen`). Required for self-signed `wss://`. |
+| `--server` | `$FUSEBOX_SERVER` | Reverse endpoint printed by `fusebox-sandbox --listen` (`wss://<vps>:8765/v1/reverse`) or `fusebox-relay` (`wss://<vps>:8765/v1/relay/agent`). |
+| `--server-fingerprint` | `$FUSEBOX_SERVER_FINGERPRINT` | Pin the remote leaf TLS certificate SHA-256 (`sha256:<hex>`). Required for self-signed `wss://`. |
+| `--device` | sanitized hostname (`$FUSEBOX_DEVICE`) | Device identifier registered with `fusebox-relay` (`[A-Za-z0-9._-]+`, 1..64 chars). |
+| `--workspace` | sanitized `--root` folder name (`$FUSEBOX_WORKSPACE`) | Workspace identifier registered with `fusebox-relay` (`[A-Za-z0-9._-]+`, 1..64 chars). |
 | `--require-tls` | `false` | Refuse plaintext `ws://` even to loopback or private LAN addresses. |
 | `--allow-insecure-ws` | `false` | Opt-out allowing plaintext `ws://` to non-private (public) addresses (unsafe). |
 
 Plaintext `ws://` is allowed silently for loopback, allowed with a warning when every resolved IP (including internal DNS lookups) falls in private/LAN ranges (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `fc00::/7`, `fe80::/10`), and refused for public addresses unless `--allow-insecure-ws` is set.
+
+### 5.2.1 `fusebox-relay` (Multi-Device / Multi-Session Reverse Relay)
+
+Run `fusebox-relay` on a cloud VPS to accept persistent outbound tunnels from multiple PCs/workspaces on one public TLS port while allowing multiple local `fusebox-sandbox` sessions to attach concurrently to the same or different workspaces:
+
+```bash
+# On VPS (single public TLS port for agents; local-only attach/list on 127.0.0.1:8766 or unix:///run/fusebox-relay.sock)
+fusebox-relay serve --agent-listen 0.0.0.0:8765 --attach-listen 127.0.0.1:8766 --token "$FUSEBOX_TOKEN"
+
+# On Windows/macOS/Linux PCs (no inbound port needed)
+fusebox-agent connect \
+  --server wss://<vps>:8765/v1/relay/agent \
+  --server-fingerprint sha256:<hex> \
+  --device win-pc --workspace repo-a \
+  --token "$FUSEBOX_TOKEN" --root D:\projects\repo-a
+
+# On VPS: inspect online targets and attach one or more concurrent sandboxes
+fusebox-relay list --token "$FUSEBOX_TOKEN"
+fusebox-sandbox --driver kiri --oci-network none \
+  --server "ws://127.0.0.1:8766/v1/relay/attach?target=win-pc/repo-a" \
+  --token "$FUSEBOX_TOKEN" -- claude
+```
+
+| Flag (`serve`) | Default | Description |
+|---|---|---|
+| `--agent-listen` | `0.0.0.0:8765` | Public address serving **only** `/v1/relay/agent`. |
+| `--attach-listen` | `127.0.0.1:8766` | Local-only address serving `/v1/relay/attach` and `/v1/relay/list` (`127.0.0.1:<port>`, `[::1]:<port>`, or `unix:///path/to.sock`; non-loopback TCP is refused by default). When using `unix://`, attach with `--server "ws+unix:///path/to.sock:/v1/relay/attach?target=<device>/<workspace>"`. |
+| `--tls` | `true` | Serve `--agent-listen` over TLS (reuses/creates `~/.config/fusebox/listen-{cert,key}.pem` unless `--tls-cert`/`--tls-key` are set). |
+| `--token` | `$FUSEBOX_TOKEN` | Shared Bearer token (auto-generated if omitted and no `--device-tokens-file`/`--attach-token` is set). |
+| `--attach-token` | `--token` (`$FUSEBOX_ATTACH_TOKEN`) | Optional distinct Bearer token for local attach and `fusebox-relay list`. |
+| `--device-tokens-file` | `""` | Optional JSON (`{"macbook":"tok1","win-pc/repo-a":"tok2"}`) or `key=token` file for per-device / per-target tokens. |
+| `--grace-period` | `60s` | Offline hold window (`state=reconnecting`) for PC sleep/wake before pruning the target slot. |
+| `--ping-interval` | `25s` | WebSocket keepalive ping interval on agent tunnels. |
+| `--max-agents`, `--max-sandboxes` | `256`, `256` | Connection caps for registered targets and concurrent attached sandboxes. |
+
+Subcommand `fusebox-relay list [--attach-addr http://127.0.0.1:8766 | unix:///path] [--token ...] [--json]` lists registered targets, online/reconnecting state, and active session counts.
 
 ### 5.3 `fusebox-agent audit-export`
 

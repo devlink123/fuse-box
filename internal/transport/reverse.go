@@ -199,6 +199,8 @@ func (l *ReverseListener) Close() error {
 type ReverseDialerConfig struct {
 	URL             string
 	AuthToken       string
+	DeviceID        string // sent as X-Fusebox-Device (used by fusebox-relay)
+	WorkspaceID     string // sent as X-Fusebox-Workspace (used by fusebox-relay)
 	Security        DialSecurity
 	Backoffs        []time.Duration // default 0,1,3,6,15,30s; the last value repeats forever
 	DialTimeout     time.Duration
@@ -277,6 +279,12 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 		hdr := http.Header{}
 		if cfg.AuthToken != "" {
 			hdr.Set("Authorization", "Bearer "+cfg.AuthToken)
+		}
+		if d := strings.TrimSpace(cfg.DeviceID); d != "" {
+			hdr.Set("X-Fusebox-Device", d)
+		}
+		if w := strings.TrimSpace(cfg.WorkspaceID); w != "" {
+			hdr.Set("X-Fusebox-Workspace", w)
 		}
 		dialer := websocket.Dialer{
 			Subprotocols:     []string{protocol.Subprotocol},

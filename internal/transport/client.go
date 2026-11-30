@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -134,17 +136,39 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 	if c.cfg.AuthToken != "" {
 		hdr.Set("Authorization", "Bearer "+c.cfg.AuthToken)
 	}
+	dialURL := c.cfg.URL
 	dialer := websocket.Dialer{
 		Subprotocols:     []string{protocol.Subprotocol},
 		HandshakeTimeout: c.cfg.DialTimeout,
 		TLSClientConfig:  c.cfg.TLSConfig,
 	}
-	conn, resp, err := dialer.DialContext(dialCtx, c.cfg.URL, hdr)
+	if strings.HasPrefix(dialURL, "ws+unix://") {
+		rest := strings.TrimPrefix(dialURL, "ws+unix://")
+		idx := strings.Index(rest, ":/")
+		if idx <= 0 {
+			return nil, protocol.NewErrnoError(protocol.ErrnoINVAL, fmt.Sprintf("invalid ws+unix URL %q (want ws+unix:///path/to.sock:/v1/...)", RedactURL(c.cfg.URL)))
+		}
+		sockPath := rest[:idx]
+		reqPath := rest[idx+1:]
+		dialURL = "ws://unix" + reqPath
+		dialer.NetDialContext = func(dctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dctx, "unix", sockPath)
+		}
+	}
+	conn, resp, err := dialer.DialContext(dialCtx, dialURL, hdr)
 	if err != nil {
-		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
+		statusCode := 0
+		if resp != nil {
+			statusCode = resp.StatusCode
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+		}
+		if statusCode == http.StatusUnauthorized {
 			return nil, protocol.NewErrnoError(protocol.ErrnoACCES, "tunnel authentication rejected")
 		}
-		return nil, protocol.NewErrnoError(protocol.ErrnoNOTCONN, fmt.Sprintf("dial %s: %v", c.cfg.URL, err))
+		return nil, protocol.NewErrnoError(protocol.ErrnoNOTCONN, fmt.Sprintf("dial %s: %v", RedactURL(c.cfg.URL), err))
 	}
 
 	var peer *Peer
