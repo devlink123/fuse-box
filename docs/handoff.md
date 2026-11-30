@@ -56,7 +56,7 @@ This document captures the exact state of the repository, merged pull requests, 
 Run this single verification sequence at the start of any new session to confirm the workspace is healthy:
 
 ```bash
-# 1. Verify Linux static builds (all 6 commands) and Windows zero-CGO cross-build
+# 1. Verify Linux static builds (all 7 commands) and Windows zero-CGO cross-build
 CGO_ENABLED=0 go build ./cmd/... && \
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/fusebox-agent.exe ./cmd/fusebox-agent && \
 rm -f /tmp/fusebox-agent.exe
@@ -135,7 +135,7 @@ The following candidate enhancements address remaining cross-network, container-
 
 ### 5.1 Optional Reverse-Connect Transport (`fusebox-agent connect`, inspired by `cc-desk-tunnel`)
 - **Direct Reverse Mode — DONE (`feat/reverse-connect`)**: `fusebox-sandbox --listen <addr>` (default persistent self-signed ECDSA TLS in `~/.config/fusebox/listen-{cert,key}.pem`, `/v1/reverse`, passive `ConnAcceptor` in `transport.Client` with takeover, 60s grace period, and post-expiry recovery) + `fusebox-agent connect` (pinned `--server-fingerprint`, LAN/internal-DNS plaintext relaxation with warning, `--require-tls` / `--allow-insecure-ws`, infinite `0->1->3->6->15->30s` reconnect). Verified on Windows <-> WSL2 and Windows <-> Ubuntu 26.04 VPS Kiri.
-- **Multi-Device / Multi-Session Reverse Relay** (optional next step): single public TLS port on VPS accepting persistent outbound connections keyed by `device_id`/`workspace_id`, with offline reconnect grace hold on PC sleep/wake so active cloud agent sessions survive brief disconnects.
+- **Multi-Device / Multi-Session Reverse Relay — DONE (`feat/multi-device-relay`)**: `cmd/fusebox-relay` (`serve` & `list`) + `internal/transport/relay.go` (`ws+unix://` and loopback TCP local-only attach/list isolation, public TLS `/v1/relay/agent`, per-device/per-target tokens, frame-level `"c<N>:"` request-ID & `rpc.cancel` rewriting, `session_id` notification routing + hijack rejection, WebSocket keepalive pings, takeover + 60s offline grace hold) + `fusebox-agent connect --device/--workspace`. Live-verified on Ubuntu 26.04 VPS (`user01`, Kiri 0.2.2) with 2 concurrent Windows agents and 3 simultaneous Kiri sandboxes.
 
 ### 5.2 Driver, Cross-OS & Runtime Limitations to Address
 1. **OCI (`kiri`/`docker`/`podman`) `--forward` & Built-in Allowlisted AI API Proxy under `--oci-network none` — DONE**:

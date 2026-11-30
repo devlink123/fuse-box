@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -134,17 +136,32 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 	if c.cfg.AuthToken != "" {
 		hdr.Set("Authorization", "Bearer "+c.cfg.AuthToken)
 	}
+	dialURL := c.cfg.URL
 	dialer := websocket.Dialer{
 		Subprotocols:     []string{protocol.Subprotocol},
 		HandshakeTimeout: c.cfg.DialTimeout,
 		TLSClientConfig:  c.cfg.TLSConfig,
 	}
-	conn, resp, err := dialer.DialContext(dialCtx, c.cfg.URL, hdr)
+	if strings.HasPrefix(dialURL, "ws+unix://") {
+		sockPath, reqPath, err := splitWSUnixURL(dialURL)
+		if err != nil {
+			return nil, protocol.NewErrnoError(protocol.ErrnoINVAL, err.Error())
+		}
+		dialURL = "ws://unix" + reqPath
+		dialer.NetDialContext = func(dctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dctx, "unix", sockPath)
+		}
+	}
+	conn, resp, err := dialer.DialContext(dialCtx, dialURL, hdr)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	if err != nil {
 		if resp != nil && resp.StatusCode == http.StatusUnauthorized {
 			return nil, protocol.NewErrnoError(protocol.ErrnoACCES, "tunnel authentication rejected")
 		}
-		return nil, protocol.NewErrnoError(protocol.ErrnoNOTCONN, fmt.Sprintf("dial %s: %v", c.cfg.URL, err))
+		return nil, protocol.NewErrnoError(protocol.ErrnoNOTCONN, fmt.Sprintf("dial %s: %v", RedactURL(c.cfg.URL), err))
 	}
 
 	var peer *Peer
@@ -158,6 +175,25 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 		},
 	})
 	return peer, nil
+}
+
+// splitWSUnixURL splits "ws+unix://<sockPath>:<reqPath>[?<query>]" safely even when <sockPath>
+// contains a Windows drive colon (e.g. "ws+unix://C:/tmp/relay.sock:/v1/relay/attach?target=a/b").
+func splitWSUnixURL(raw string) (sockPath, reqPath string, err error) {
+	rest := strings.TrimPrefix(raw, "ws+unix://")
+	beforeQuery := rest
+	query := ""
+	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
+		beforeQuery = rest[:qIdx]
+		query = rest[qIdx:]
+	}
+	idx := strings.LastIndex(beforeQuery, ":/")
+	if idx <= 0 {
+		return "", "", fmt.Errorf("invalid ws+unix URL %q (want ws+unix:///path/to.sock:/v1/...)", RedactURL(raw))
+	}
+	sockPath = beforeQuery[:idx]
+	reqPath = beforeQuery[idx+1:] + query
+	return sockPath, reqPath, nil
 }
 
 func (c *Client) onPeerClosed(closedPeer *Peer, closeErr error) {

@@ -11,7 +11,13 @@ const (
 	Subprotocol = "fusebox.v1"
 	TunnelPath  = "/v1/tunnel"
 	// ReversePath is served by `fusebox-sandbox --listen`; `fusebox-agent connect` dials it outbound.
-	ReversePath    = "/v1/reverse"
+	ReversePath = "/v1/reverse"
+	// RelayAgentPath is served by `fusebox-relay` on its public TLS listener for outbound `fusebox-agent connect`.
+	RelayAgentPath = "/v1/relay/agent"
+	// RelayAttachPath is served by `fusebox-relay` on its local-only listener for `fusebox-sandbox --server`.
+	RelayAttachPath = "/v1/relay/attach"
+	// RelayListPath is served by `fusebox-relay` on its local-only listener to list registered targets.
+	RelayListPath  = "/v1/relay/list"
 	JSONRPCVersion = "2.0"
 
 	DefaultMaxChunkBytes       = 256 * 1024

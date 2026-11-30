@@ -199,6 +199,8 @@ func (l *ReverseListener) Close() error {
 type ReverseDialerConfig struct {
 	URL             string
 	AuthToken       string
+	DeviceID        string // sent as X-Fusebox-Device (used by fusebox-relay)
+	WorkspaceID     string // sent as X-Fusebox-Workspace (used by fusebox-relay)
 	Security        DialSecurity
 	Backoffs        []time.Duration // default 0,1,3,6,15,30s; the last value repeats forever
 	DialTimeout     time.Duration
@@ -278,6 +280,12 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 		if cfg.AuthToken != "" {
 			hdr.Set("Authorization", "Bearer "+cfg.AuthToken)
 		}
+		if d := strings.TrimSpace(cfg.DeviceID); d != "" {
+			hdr.Set("X-Fusebox-Device", d)
+		}
+		if w := strings.TrimSpace(cfg.WorkspaceID); w != "" {
+			hdr.Set("X-Fusebox-Workspace", w)
+		}
 		dialer := websocket.Dialer{
 			Subprotocols:     []string{protocol.Subprotocol},
 			HandshakeTimeout: cfg.DialTimeout,
@@ -300,13 +308,16 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 				return nil
 			}
 			if resp != nil && resp.StatusCode == http.StatusUnauthorized {
-				return fmt.Errorf("sandbox rejected the token (401 unauthorized)")
+				return fmt.Errorf("remote endpoint rejected the token (401 unauthorized)")
+			}
+			if resp != nil && resp.StatusCode == http.StatusBadRequest {
+				return fmt.Errorf("remote endpoint rejected reverse-connect parameters (400 bad request)")
 			}
 			if isFatalTLSError(err) {
 				if errors.Is(err, ErrFingerprintMismatch) {
-					return fmt.Errorf("refusing to connect: %w (the sandbox certificate changed or the connection is being intercepted)", err)
+					return fmt.Errorf("refusing to connect: %w (the server certificate changed or the connection is being intercepted)", err)
 				}
-				return fmt.Errorf("refusing to connect: server certificate not trusted: %w (pass --server-fingerprint printed by fusebox-sandbox --listen)", err)
+				return fmt.Errorf("refusing to connect: server certificate not trusted: %w (pass --server-fingerprint printed by fusebox-sandbox --listen or fusebox-relay)", err)
 			}
 			logf("reverse connect %s failed: %v (retrying)", RedactURL(plan.URL.String()), err)
 			continue
@@ -321,7 +332,7 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 		cfg.Attach(peer)
 		peer.Start()
 		retries = 0
-		logf("connected to sandbox %s (%s)", RedactURL(plan.URL.String()), plan.Scope)
+		logf("connected to %s (%s)", RedactURL(plan.URL.String()), plan.Scope)
 		if cfg.OnConnected != nil {
 			cfg.OnConnected(peer)
 		}
@@ -331,7 +342,7 @@ func RunReverseDialer(ctx context.Context, cfg ReverseDialerConfig) error {
 			_ = peer.Close()
 			return nil
 		case <-peer.Done():
-			logf("sandbox connection lost: %v (reconnecting)", peer.CloseError())
+			logf("remote connection lost: %v (reconnecting)", peer.CloseError())
 		}
 	}
 }
