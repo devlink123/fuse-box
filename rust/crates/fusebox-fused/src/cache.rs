@@ -229,6 +229,7 @@ impl LayeredCache {
     }
 
     /// Drops a path's attr/negative/dir/content entries and its parent listing.
+    /// `read_mtime` survives invalidation so pre-write optimistic checks still catch concurrent edits.
     pub fn invalidate_path(&self, p: &str) {
         let k = vpath::clean(p);
         let parent = vpath::parent(&k);

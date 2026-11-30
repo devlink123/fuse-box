@@ -8,32 +8,41 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/devlink123/fuse-box/internal/pathmap"
+	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/transport"
 	"github.com/fsnotify/fsnotify"
 )
 
 type Config struct {
-	ListenAddr          string
-	AuthToken           string
-	DeviceID            string
-	Mapper              *pathmap.Mapper
-	Policy              PolicyChecker
-	Auditor             AuditRecorder
-	FixedEnv            map[string]string
-	PassHostEnvKeys     []string
-	FilterSystemFiles   bool
-	MaxChunkBytes       int
-	SmallFileMaxBytes   int
-	LargeFileGuardBytes int64
-	MaxExecOutputBytes  int
-	EnableWatcher       bool
-	SimulatedRTT        time.Duration
+	ListenAddr             string
+	AuthToken              string
+	AllowInsecureNoToken   bool
+	DeviceID               string
+	Mapper                 *pathmap.Mapper
+	Policy                 PolicyChecker
+	Auditor                AuditRecorder
+	FixedEnv               map[string]string
+	PassHostEnvKeys        []string
+	FilterSystemFiles      bool
+	IsolateSessionHome     *bool
+	SessionHomeBaseDir     string
+	AllowGlobalPkgInstall  bool
+	ExecVenue              *protocol.ExecVenueConfig
+	MaxChunkBytes          int
+	SmallFileMaxBytes      int
+	LargeFileGuardBytes    int64
+	LargeFileGuardExtBytes map[string]int64
+	MaxExecOutputBytes     int
+	EnableWatcher          bool
+	SimulatedRTT           time.Duration
 	// AuditReads gates read/stat/list FS audit rows when false; denials are still audited.
 	AuditReads *bool
 }
@@ -63,13 +72,16 @@ type managedProc struct {
 	guard       *procGuard // Windows Job Object; nil on Unix or when job assignment failed
 	pty         ptySession // nil in pipe mode
 	stdin       io.WriteCloser
+	stdoutBuf   *ringBuffer
+	stderrBuf   *ringBuffer
 	startedAtNs int64
 
-	mu       sync.Mutex
-	running  bool
-	exitCode int
-	exitErr  string
-	doneCh   chan struct{}
+	mu          sync.Mutex
+	running     bool
+	exitCode    int
+	exitErr     string
+	completedAt time.Time
+	doneCh      chan struct{}
 }
 
 type idempotencyEntry struct {
@@ -80,13 +92,15 @@ type idempotencyEntry struct {
 type sessionState struct {
 	id string
 
-	mu          sync.Mutex
-	peer        *transport.Peer
-	handles     map[string]*openHandle
-	procs       map[string]*managedProc
-	procsByIdem map[string]*managedProc
-	idemCache   map[string]idempotencyEntry
-	tcpStreams  map[string]net.Conn
+	mu             sync.Mutex
+	peer           *transport.Peer
+	handles        map[string]*openHandle
+	procs          map[string]*managedProc
+	procsByIdem    map[string]*managedProc
+	idemCache      map[string]idempotencyEntry
+	tcpStreams     map[string]net.Conn
+	sessionHomeDir string
+	sessionTmpDir  string
 }
 
 func newSessionState(id string) *sessionState {
@@ -138,17 +152,32 @@ func New(cfg Config) (*Agent, error) {
 	if cfg.LargeFileGuardBytes <= 0 {
 		cfg.LargeFileGuardBytes = protocol.DefaultLargeFileGuardBytes
 	}
+	if cfg.LargeFileGuardExtBytes == nil {
+		cfg.LargeFileGuardExtBytes = protocol.DefaultLargeFileGuardExtBytes()
+	} else {
+		cfg.LargeFileGuardExtBytes = protocol.NormalizeExtGuardMap(cfg.LargeFileGuardExtBytes)
+	}
 	if cfg.MaxExecOutputBytes <= 0 {
 		cfg.MaxExecOutputBytes = protocol.DefaultMaxExecOutputBytes
 	}
 	if len(cfg.PassHostEnvKeys) == 0 {
+		// Pass only read-only toolchain location & locale variables from host PC;
+		// user identity/profile/cache directories are isolated per session.
 		cfg.PassHostEnvKeys = []string{
-			"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
-			"TEMP", "TMP", "USERPROFILE", "HOME", "HOMEDRIVE", "HOMEPATH",
-			"LOCALAPPDATA", "APPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
-			"DOTNET_ROOT", "GOPATH", "GOROOT", "CARGO_HOME", "RUSTUP_HOME",
+			"PATH", "Path", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC",
+			"PROGRAMFILES", "PROGRAMFILES(X86)", "GOROOT", "RUSTUP_HOME", "DOTNET_ROOT",
 			"LANG", "LC_ALL", "TZ",
 		}
+		if cfg.ExecVenue != nil && len(cfg.ExecVenue.PassHostEnvKeys) > 0 {
+			cfg.PassHostEnvKeys = append(cfg.PassHostEnvKeys, cfg.ExecVenue.PassHostEnvKeys...)
+		}
+	}
+	if cfg.SessionHomeBaseDir == "" {
+		dirName := "fusebox-agent-sessions"
+		if uid := os.Getuid(); uid >= 0 {
+			dirName = fmt.Sprintf("fusebox-agent-sessions-%d", uid)
+		}
+		cfg.SessionHomeBaseDir = filepath.Join(os.TempDir(), dirName)
 	}
 
 	a := &Agent{
@@ -161,16 +190,11 @@ func New(cfg Config) (*Agent, error) {
 		ListenAddr:   cfg.ListenAddr,
 		AuthToken:    cfg.AuthToken,
 		SimulatedRTT: cfg.SimulatedRTT,
+		AllowSource: func(r *http.Request) bool {
+			return a.cfg.Policy.IsSourceAllowed(policy.IPFromRemoteAddr(r.RemoteAddr))
+		},
 		OnPeer: func(peer *transport.Peer, _ *http.Request) {
-			transport.SetPeerHandlers(
-				peer,
-				func(ctx context.Context, env *protocol.Envelope) (any, error) {
-					return a.handleRequest(ctx, peer, env)
-				},
-				func(env *protocol.Envelope) {
-					a.handleNotification(peer, env)
-				},
-			)
+			a.AttachPeer(peer)
 		},
 	})
 
@@ -186,6 +210,33 @@ func New(cfg Config) (*Agent, error) {
 
 func (a *Agent) Start() (string, error) {
 	return a.srv.Start()
+}
+
+// AttachPeer installs the agent's RPC handlers on a tunnel Peer before its read loop starts.
+// It is shared by `serve` (accepted connections) and `connect` (outbound reverse connections).
+func (a *Agent) AttachPeer(peer *transport.Peer) {
+	transport.SetPeerHandlers(
+		peer,
+		func(ctx context.Context, env *protocol.Envelope) (any, error) {
+			return a.handleRequest(ctx, peer, env)
+		},
+		func(env *protocol.Envelope) {
+			a.handleNotification(peer, env)
+		},
+	)
+}
+
+// Connect runs `fusebox-agent connect`: it keeps an outbound tunnel to `fusebox-sandbox --listen`
+// alive until ctx is cancelled (no inbound port is opened on this machine).
+func (a *Agent) Connect(ctx context.Context, cfg transport.ReverseDialerConfig) error {
+	if cfg.AuthToken == "" {
+		cfg.AuthToken = a.cfg.AuthToken
+	}
+	if cfg.SimulatedRTT == 0 {
+		cfg.SimulatedRTT = a.cfg.SimulatedRTT
+	}
+	cfg.Attach = a.AttachPeer
+	return transport.RunReverseDialer(ctx, cfg)
 }
 
 func (a *Agent) Addr() string {
@@ -256,6 +307,10 @@ func (a *Agent) cleanupSession(s *sessionState) {
 		conns = append(conns, c)
 	}
 	s.tcpStreams = make(map[string]net.Conn)
+	sessHome := s.sessionHomeDir
+	sessTmp := s.sessionTmpDir
+	s.sessionHomeDir = ""
+	s.sessionTmpDir = ""
 	s.mu.Unlock()
 
 	for _, h := range handles {
@@ -272,22 +327,74 @@ func (a *Agent) cleanupSession(s *sessionState) {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	if sessHome != "" {
+		_ = os.RemoveAll(filepath.Dir(sessHome))
+	} else if sessTmp != "" {
+		_ = os.RemoveAll(filepath.Dir(sessTmp))
+	}
+}
+
+func (a *Agent) isolateSessionHome() bool {
+	if a.cfg.IsolateSessionHome != nil {
+		return *a.cfg.IsolateSessionHome
+	}
+	if a.cfg.ExecVenue != nil && a.cfg.ExecVenue.IsolateSessionHome != nil {
+		return *a.cfg.ExecVenue.IsolateSessionHome
+	}
+	return true
+}
+
+func (a *Agent) ensureSessionDirs(s *sessionState) (homeDir, tmpDir string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessionHomeDir != "" && s.sessionTmpDir != "" {
+		return s.sessionHomeDir, s.sessionTmpDir, nil
+	}
+	safeID := strings.NewReplacer("/", "_", `\`, "_", "..", "_", ":", "_").Replace(s.id)
+	if safeID == "" {
+		safeID = "default"
+	}
+	base := filepath.Join(a.cfg.SessionHomeBaseDir, safeID)
+	homeDir = filepath.Join(base, "home")
+	tmpDir = filepath.Join(base, "tmp")
+	if err := os.MkdirAll(homeDir, 0700); err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(tmpDir, 0700); err != nil {
+		return "", "", err
+	}
+	s.sessionHomeDir = homeDir
+	s.sessionTmpDir = tmpDir
+	return homeDir, tmpDir, nil
+}
+
+type portPolicyReporter interface {
+	AllowedPorts() []int
+	AllowAllLocalPorts() bool
 }
 
 func (a *Agent) capabilities() protocol.Capabilities {
-	return protocol.Capabilities{
-		ProtocolVersion:     protocol.Version,
-		HostOS:              collectHostMetrics(a.cfg.Mapper.HostRoot()).HostOS,
-		HostArch:            collectHostMetrics(a.cfg.Mapper.HostRoot()).HostArch,
-		CaseSensitive:       a.cfg.Mapper.CaseSensitive(),
-		WindowsSemantics:    a.cfg.Mapper.WindowsSemantics(),
-		MaxChunkBytes:       a.cfg.MaxChunkBytes,
-		SmallFileMaxBytes:   a.cfg.SmallFileMaxBytes,
-		LargeFileGuardBytes: a.cfg.LargeFileGuardBytes,
-		MaxExecOutputBytes:  a.cfg.MaxExecOutputBytes,
-		SupportedShells:     supportedHostShells(),
-		SupportsPTY:         ptySupported(),
+	m := collectHostMetrics(a.cfg.Mapper.HostRoot())
+	caps := protocol.Capabilities{
+		ProtocolVersion:        protocol.Version,
+		HostOS:                 m.HostOS,
+		HostArch:               m.HostArch,
+		CaseSensitive:          a.cfg.Mapper.CaseSensitive(),
+		WindowsSemantics:       a.cfg.Mapper.WindowsSemantics(),
+		MaxChunkBytes:          a.cfg.MaxChunkBytes,
+		SmallFileMaxBytes:      a.cfg.SmallFileMaxBytes,
+		LargeFileGuardBytes:    a.cfg.LargeFileGuardBytes,
+		LargeFileGuardExtBytes: a.cfg.LargeFileGuardExtBytes,
+		MaxExecOutputBytes:     a.cfg.MaxExecOutputBytes,
+		SupportedShells:        supportedHostShells(),
+		SupportsPTY:            ptySupported(),
+		ExecVenue:              a.cfg.ExecVenue,
 	}
+	if pr, ok := a.cfg.Policy.(portPolicyReporter); ok {
+		caps.AllowedPorts = pr.AllowedPorts()
+		caps.AllowAllLocalPorts = pr.AllowAllLocalPorts()
+	}
+	return caps
 }
 
 func (a *Agent) lookupIdem(s *sessionState, key string) (any, bool) {
@@ -446,6 +553,8 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		return a.handleFSReadLink(ctx, sess, env)
 	case protocol.MethodFSSymlink:
 		return a.handleFSSymlink(ctx, sess, env)
+	case protocol.MethodFSLink:
+		return a.handleFSLink(ctx, sess, env)
 	case protocol.MethodFSSetMode:
 		return a.handleFSSetMode(ctx, sess, env)
 
@@ -454,6 +563,8 @@ func (a *Agent) handleRequest(ctx context.Context, peer *transport.Peer, env *pr
 		return a.handleExecStart(ctx, sess, env)
 	case protocol.MethodExecStatus:
 		return a.handleExecStatus(ctx, sess, env)
+	case protocol.MethodExecLogs:
+		return a.handleExecLogs(ctx, sess, env)
 	case protocol.MethodExecStdin:
 		return a.handleExecStdin(ctx, sess, env)
 	case protocol.MethodExecSignal:

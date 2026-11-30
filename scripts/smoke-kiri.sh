@@ -9,8 +9,7 @@ fixture=$(mktemp -d "${HOST_WORKSPACE%/}/fusebox-smoke.XXXXXXXX")
 state=$(mktemp -d)
 session=${fixture##*/}
 cleanup() {
-  # Remove the staged provider credentials even if the guest left extra files.
-  rm -f -- "$state/$session/home/.claude/settings.json"
+  rm -f -- "$state/provider/settings.json"
   rm -f -- "$fixture/input.txt" "$fixture/result.txt"
   rmdir -- "$fixture" || printf 'Additional smoke task files remain in %s\n' "$fixture" >&2
   # A disconnected FUSE mount can fail stat(). Never cross it during cleanup.
@@ -19,15 +18,14 @@ cleanup() {
 trap cleanup EXIT
 printf '%s\n' "Windows fixture ${fixture##*/}" > "$fixture/input.txt"
 args=(--driver kiri --server "$FUSEBOX_SERVER" --session "$session" --state-dir "$state"
+      --mount-host-agents=false --oci-network none
       --proxy-bash "$bin/proxy-bash" --oci-image "${FUSEBOX_IMAGE:-debian:bookworm-slim}")
 if [[ -n ${FUSEBOX_OCI_USERNS:-} ]]; then args+=(--oci-userns "$FUSEBOX_OCI_USERNS"); fi
 if [[ -n ${FUSEBOX_CLAUDE_BIN:-} ]]; then
   : "${FUSEBOX_CLAUDE_SETTINGS:?set the path to the Claude Code provider settings.json}"
-  home="$state/$session/home"
-  mkdir -p -m 700 "$home/.claude"
-  install -m 755 "$FUSEBOX_CLAUDE_BIN" "$home/claude"
-  # Copy only the provider settings needed by the CLI into this private session.
-  python3 - "$FUSEBOX_CLAUDE_SETTINGS" "$home/.claude/settings.json" <<'PY'
+  mkdir -m 700 "$state/provider"
+  # Let the sandbox launcher inject credentials into the upstream request.
+  python3 - "$FUSEBOX_CLAUDE_SETTINGS" "$state/provider/settings.json" <<'PY'
 import json
 import os
 import sys
@@ -42,9 +40,13 @@ provider["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
 with os.fdopen(os.open(sys.argv[2], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as dest:
     json.dump({"env": provider}, dest)
 PY
-  args+=(--oci-network "${FUSEBOX_OCI_NETWORK:-none}")
+  claude_bin=$(realpath -- "$FUSEBOX_CLAUDE_BIN")
+  args+=(--bind "$claude_bin:/opt/claude:ro" --claude-dir "$state/provider" --ai-proxy)
+  if [[ ${FUSEBOX_AI_PROXY_ALLOW_PRIVATE:-0} == 1 ]]; then
+    args+=(--ai-proxy-allow-private)
+  fi
   task="Read /workspace/$session/input.txt. Write /workspace/$session/result.txt containing the input line followed by the exact suffix ' (written by Kiri)' and a single newline."
-  "$bin/fusebox-sandbox" "${args[@]}" -- /home/sandbox/claude -p --tools Read,Write \
+  "$bin/fusebox-sandbox" "${args[@]}" -- /opt/claude -p --tools Read,Write \
     --allowedTools Read,Write --strict-mcp-config --no-session-persistence "$task" </dev/null
 else
   "$bin/fusebox-sandbox" "${args[@]}" -- /bin/sh -ec '

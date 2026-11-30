@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -132,12 +133,17 @@ func TestReconnectAndExpiry(t *testing.T) {
 	// Shut down server completely so bounded retries exhaust and mount transitions to StateExpired.
 	_ = srv.Close()
 
-	deadline := time.Now().Add(1 * time.Second)
+	// Windows CI can take well over 1s to surface a localhost WebSocket close:
+	// Peer.shutdown may block up to 500ms writing a close frame, and the client
+	// readLoop must observe that close before reconnect/expiry even starts.
+	// The two test redials (20ms+40ms backoff, 200ms dial timeout each) only
+	// begin after that. A 1s wait left the client in StateConnected on main.
+	deadline := time.Now().Add(10 * time.Second)
 	for !expired.Load() && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !expired.Load() || client.State() != StateExpired {
-		t.Fatalf("expected client to enter StateExpired, got %s", client.State())
+		t.Fatalf("expected client to enter StateExpired, got %s expired=%v", client.State(), expired.Load())
 	}
 
 	// Fast-fail check: calls on expired mount return ENOTCONN immediately.
@@ -147,4 +153,62 @@ func TestReconnectAndExpiry(t *testing.T) {
 		t.Fatalf("expected ENOTCONN on expired mount, got %v", err)
 	}
 	_ = reconnectCount.Load()
+}
+
+func TestTunnelSourceFilterAndTokenStillRequired(t *testing.T) {
+	srv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		AuthToken:  "lan-token",
+	})
+	req := httptest.NewRequest(http.MethodGet, protocol.TunnelPath, nil)
+	req.RemoteAddr = "8.8.8.8:4444"
+	if srv.sourceAllowed(req) {
+		t.Fatal("public internet source must be denied by default")
+	}
+	req.RemoteAddr = "10.8.0.2:4444"
+	if !srv.sourceAllowed(req) {
+		t.Fatal("RFC1918 source must be allowed by default")
+	}
+	req.RemoteAddr = "100.64.0.10:8765"
+	if !srv.sourceAllowed(req) {
+		t.Fatal("100.64.0.0/10 overlay source must be allowed by default")
+	}
+	req.RemoteAddr = "127.0.0.1:9"
+	if !srv.sourceAllowed(req) {
+		t.Fatal("loopback source must be allowed by default")
+	}
+
+	addr, err := srv.Start()
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer srv.Close()
+
+	noTok := NewClient(ClientConfig{
+		URL:       "ws://" + addr + protocol.TunnelPath,
+		AuthToken: "",
+	})
+	if err := noTok.Connect(context.Background()); err == nil {
+		t.Fatal("expected missing token to be rejected")
+	}
+
+	denySrv := NewServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		AuthToken:  "lan-token",
+		AllowSource: func(_ *http.Request) bool {
+			return false
+		},
+	})
+	denyAddr, err := denySrv.Start()
+	if err != nil {
+		t.Fatalf("start deny server: %v", err)
+	}
+	defer denySrv.Close()
+	denied := NewClient(ClientConfig{
+		URL:       "ws://" + denyAddr + protocol.TunnelPath,
+		AuthToken: "lan-token",
+	})
+	if err := denied.Connect(context.Background()); err == nil {
+		t.Fatal("expected valid token from a disallowed source to be rejected")
+	}
 }

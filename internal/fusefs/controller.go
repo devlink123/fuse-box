@@ -31,6 +31,10 @@ type ControllerConfig struct {
 	RetryBackoffs  []time.Duration
 	SimulatedRTT   time.Duration
 	CacheConfig    cache.Config
+	// Acceptor enables reverse-connect mode (fusebox-sandbox --listen): ServerURL is ignored and the
+	// controller waits for fusebox-agent connect to dial in.
+	Acceptor transport.ConnAcceptor
+	Logf     func(format string, args ...any)
 }
 
 type execSubscriber struct {
@@ -62,27 +66,32 @@ type ControlRequest struct {
 	TimeoutMs      int64                             `json:"timeout_ms,omitempty"`
 	IdempotencyKey string                            `json:"idempotency_key,omitempty"`
 	Report         *protocol.AuditReportNotification `json:"report,omitempty"`
+	VenueConfig    *protocol.ExecVenueConfig         `json:"venue_config,omitempty"`
+	TailBytes      int                               `json:"tail_bytes,omitempty"`
+	Stream         string                            `json:"stream,omitempty"`
 }
 
 // ControlStreamFrame is streamed from Controller back to proxy-bash over the Unix socket.
 type ControlStreamFrame struct {
-	Kind     string             `json:"kind"` // snapshot, started, stdout, stderr, timeout_notice, exit, error, ok
-	ExecID   string             `json:"exec_id,omitempty"`
-	PTY      bool               `json:"pty,omitempty"`
-	Data     []byte             `json:"data,omitempty"`
-	ExitCode int                `json:"exit_code,omitempty"`
-	VPID     int                `json:"vpid,omitempty"`
-	Message  string             `json:"message,omitempty"`
-	Errno    string             `json:"errno,omitempty"`
-	Snapshot *SysSnapshotResult `json:"snapshot,omitempty"`
+	Kind     string                     `json:"kind"` // snapshot, started, stdout, stderr, timeout_notice, exit, error, ok, logs
+	ExecID   string                     `json:"exec_id,omitempty"`
+	PTY      bool                       `json:"pty,omitempty"`
+	Data     []byte                     `json:"data,omitempty"`
+	ExitCode int                        `json:"exit_code,omitempty"`
+	VPID     int                        `json:"vpid,omitempty"`
+	Message  string                     `json:"message,omitempty"`
+	Errno    string                     `json:"errno,omitempty"`
+	Snapshot *SysSnapshotResult         `json:"snapshot,omitempty"`
+	ExecLogs *protocol.ExecLogsResponse `json:"exec_logs,omitempty"`
 }
 
 type SysSnapshotResult struct {
-	SessionID      string                `json:"session_id"`
-	WorkspaceMount string                `json:"workspace_mount"`
-	Capabilities   protocol.Capabilities `json:"capabilities"`
-	HostMetrics    protocol.HostMetrics  `json:"host_metrics"`
-	Processes      []pidmap.Entry        `json:"processes"`
+	SessionID      string                    `json:"session_id"`
+	WorkspaceMount string                    `json:"workspace_mount"`
+	Capabilities   protocol.Capabilities     `json:"capabilities"`
+	HostMetrics    protocol.HostMetrics      `json:"host_metrics"`
+	Processes      []pidmap.Entry            `json:"processes"`
+	VenueConfig    *protocol.ExecVenueConfig `json:"venue_config,omitempty"`
 }
 
 // Controller coordinates the guest WebSocket tunnel, layered FUSE cache, virtual PID table, synthetic /proc, and proxy-bash socket.
@@ -96,6 +105,7 @@ type Controller struct {
 	mu            sync.RWMutex
 	caps          protocol.Capabilities
 	metrics       protocol.HostMetrics
+	venueOverride *protocol.ExecVenueConfig
 	subs          map[string]*execSubscriber
 	orphanOutputs map[string][]protocol.ExecOutputNotification
 	orphanExits   map[string]protocol.ExecExitNotification
@@ -128,6 +138,8 @@ func NewController(cfg ControllerConfig) *Controller {
 		AuthToken:     cfg.AuthToken,
 		SimulatedRTT:  cfg.SimulatedRTT,
 		RetryBackoffs: cfg.RetryBackoffs,
+		Acceptor:      cfg.Acceptor,
+		Logf:          cfg.Logf,
 		NotificationHandler: func(env *protocol.Envelope) {
 			c.handleNotification(env)
 		},
@@ -290,8 +302,26 @@ func (c *Controller) handleNotification(env *protocol.Envelope) {
 
 // High-level cached filesystem helpers shared by FUSE nodes and batch prefetch.
 
+func normalizeGuestVirtual(vpath string) (string, error) {
+	if strings.ContainsRune(vpath, 0) {
+		return "", protocol.NewErrnoError(protocol.ErrnoINVAL, "null byte in path")
+	}
+	if strings.Contains(vpath, `\`) {
+		return "", protocol.NewErrnoError(protocol.ErrnoINVAL, "backslash not allowed in guest virtual path")
+	}
+	for _, seg := range strings.Split(vpath, "/") {
+		if seg == ".." {
+			return "", protocol.NewErrnoError(protocol.ErrnoACCES, "parent directory traversal '..' is forbidden")
+		}
+	}
+	return path.Clean("/" + strings.TrimPrefix(vpath, "/")), nil
+}
+
 func (c *Controller) Stat(ctx context.Context, vpath string) (protocol.FileAttr, error) {
-	vpath = path.Clean("/" + strings.TrimPrefix(vpath, "/"))
+	vpath, err := normalizeGuestVirtual(vpath)
+	if err != nil {
+		return protocol.FileAttr{}, err
+	}
 	if c.client.State() == transport.StateExpired {
 		return protocol.FileAttr{}, protocol.NewErrnoError(protocol.ErrnoNOTCONN, "mount expired")
 	}
@@ -303,7 +333,7 @@ func (c *Controller) Stat(ctx context.Context, vpath string) (protocol.FileAttr,
 	}
 
 	var attr protocol.FileAttr
-	err := c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodFSStat, protocol.StatRequest{Path: vpath}, &attr)
+	err = c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodFSStat, protocol.StatRequest{Path: vpath}, &attr)
 	if err != nil {
 		rpcErr := protocol.AsRPCError(err)
 		if rpcErr.Errno == protocol.ErrnoNOENT {
@@ -319,7 +349,10 @@ func (c *Controller) PrefetchBatchStat(ctx context.Context, vpaths []string) (ma
 	var missing []string
 	out := make(map[string]*protocol.FileAttr, len(vpaths))
 	for _, p := range vpaths {
-		np := path.Clean("/" + strings.TrimPrefix(p, "/"))
+		np, err := normalizeGuestVirtual(p)
+		if err != nil {
+			return nil, err
+		}
 		if c.cache.IsNegative(np) {
 			out[np] = nil
 			continue
@@ -354,7 +387,10 @@ func (c *Controller) PrefetchBatchStat(ctx context.Context, vpaths []string) (ma
 }
 
 func (c *Controller) ListDir(ctx context.Context, vpath string) ([]protocol.DirEntry, error) {
-	vpath = path.Clean("/" + strings.TrimPrefix(vpath, "/"))
+	vpath, err := normalizeGuestVirtual(vpath)
+	if err != nil {
+		return nil, err
+	}
 	if c.client.State() == transport.StateExpired {
 		return nil, protocol.NewErrnoError(protocol.ErrnoNOTCONN, "mount expired")
 	}
@@ -469,6 +505,12 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 			active = c.pids.ActiveEntries()
 		}
 		c.refreshVProc()
+		c.mu.RLock()
+		venueCfg := c.venueOverride
+		if venueCfg == nil {
+			venueCfg = c.caps.ExecVenue
+		}
+		c.mu.RUnlock()
 		_ = enc.Encode(ControlStreamFrame{
 			Kind: "snapshot",
 			Snapshot: &SysSnapshotResult{
@@ -477,8 +519,54 @@ func (c *Controller) handleControlConn(conn net.Conn) {
 				Capabilities:   c.Capabilities(),
 				HostMetrics:    m,
 				Processes:      active,
+				VenueConfig:    venueCfg,
 			},
 		})
+
+	case "set_venue_config":
+		if req.VenueConfig == nil {
+			_ = enc.Encode(ControlStreamFrame{Kind: "error", Errno: protocol.ErrnoINVAL, Message: "venue_config is required"})
+			return
+		}
+		cp := *req.VenueConfig
+		c.mu.Lock()
+		c.venueOverride = &cp
+		c.mu.Unlock()
+		_ = enc.Encode(ControlStreamFrame{Kind: "ok"})
+
+	case "exec_logs":
+		logsReq := protocol.ExecLogsRequest{
+			ExecID:    req.ExecID,
+			TailBytes: req.TailBytes,
+			Stream:    req.Stream,
+		}
+		if req.VPID > 0 {
+			ent, ok := c.pids.LookupVPID(req.VPID)
+			if !ok {
+				var procResp protocol.ExecListResponse
+				if err := c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodExecList, nil, &procResp); err == nil {
+					c.pids.SyncFromHost(procResp.Processes)
+					ent, ok = c.pids.LookupVPID(req.VPID)
+				}
+			}
+			if !ok {
+				_ = enc.Encode(ControlStreamFrame{
+					Kind:    "error",
+					Errno:   protocol.ErrnoNOENT,
+					Message: fmt.Sprintf("process vpid %d not found in current session", req.VPID),
+				})
+				return
+			}
+			logsReq.ExecID = ent.ExecID
+			logsReq.HostPID = ent.HostPID
+		}
+		var logsResp protocol.ExecLogsResponse
+		if err := c.client.Call(ctx, c.cfg.SessionID, "", protocol.MethodExecLogs, logsReq, &logsResp); err != nil {
+			rpcErr := protocol.AsRPCError(err)
+			_ = enc.Encode(ControlStreamFrame{Kind: "error", Errno: rpcErr.Errno, Message: rpcErr.Message})
+			return
+		}
+		_ = enc.Encode(ControlStreamFrame{Kind: "logs", ExecLogs: &logsResp})
 
 	case "kill_vpid":
 		ent, ok := c.pids.LookupVPID(req.VPID)

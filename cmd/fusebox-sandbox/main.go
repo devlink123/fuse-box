@@ -37,13 +37,35 @@ func main() {
 	}
 	opts.ProxyBash = pbashPath
 
+	var rev *reverseSetup
+	if opts.Listen != "" {
+		rev, err = startReverseListener(&opts)
+		if err != nil {
+			log.Fatalf("%v", err)
+		}
+	}
+
 	cfg, err := opts.OrchestratorConfig()
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
+	if rev != nil {
+		cfg.ReverseAcceptor = rev.Listener
+		defer rev.Listener.Close()
+		log.Printf("fusebox-sandbox: %s", rev.Banner)
+	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	if opts.PrintAgentPrompt {
+		guide, err := sandbox.FetchAgentGuide(ctx, cfg)
+		if err != nil {
+			log.Fatalf("fetch agent prompt failed: %v", err)
+		}
+		_, _ = os.Stdout.WriteString(guide)
+		return
+	}
 
 	sess, err := sandbox.StartManagedSession(ctx, cfg)
 	if err != nil {

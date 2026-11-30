@@ -30,6 +30,47 @@ pub struct SessionOpenRequest {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ExecVenueConfig {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_phase: String,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub ai_agent_prefixes: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub container_only_tools: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub container_only_prefixes: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub host_local_tools: Vec<String>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub host_local_prefixes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolate_session_home: Option<bool>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub allow_global_pkg_install: bool,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub pass_host_env_keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Capabilities {
     pub protocol_version: String,
     pub host_os: String,
@@ -44,6 +85,8 @@ pub struct Capabilities {
     pub supported_shells: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub supports_pty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exec_venue: Option<ExecVenueConfig>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,6 +365,27 @@ pub struct RenameRequest {
 #[serde(default)]
 pub struct ReadLinkResponse {
     pub target: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SymlinkRequest {
+    pub path: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkRequest {
+    pub old_path: String,
+    pub new_path: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SetModeRequest {
+    pub path: String,
+    pub mode: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,6 +779,40 @@ mod tests {
                 ..Default::default()
             }),
             r#"{"exec_id":"exec-1","host_pid":42,"reattached":false,"started_at_ns":0}"#
+        );
+    }
+
+    #[test]
+    fn link_symlink_set_mode_and_exec_venue_wire_format() {
+        assert_eq!(
+            enc(&LinkRequest {
+                old_path: "/a.txt".into(),
+                new_path: "/b.txt".into(),
+            }),
+            r#"{"old_path":"/a.txt","new_path":"/b.txt"}"#
+        );
+        assert_eq!(
+            enc(&SymlinkRequest {
+                path: "/l".into(),
+                target: "a.txt".into(),
+            }),
+            r#"{"path":"/l","target":"a.txt"}"#
+        );
+        assert_eq!(
+            enc(&SetModeRequest {
+                path: "/run.sh".into(),
+                mode: 0o755,
+            }),
+            r#"{"path":"/run.sh","mode":493}"#
+        );
+        let venue = ExecVenueConfig {
+            default_phase: "task".into(),
+            ai_agent_prefixes: vec!["/opt/fusebox/agents".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            enc(&venue),
+            r#"{"default_phase":"task","ai_agent_prefixes":["/opt/fusebox/agents"]}"#
         );
     }
 }

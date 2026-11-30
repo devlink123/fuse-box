@@ -29,7 +29,8 @@ func NewOCIDriver(preferred string) *OCIDriver {
 
 func (d *OCIDriver) Name() string { return "oci" }
 
-// DetectOCIRuntime locates Kiri, its Docker-compatible socket, Docker, or Podman.
+// DetectOCIRuntime selects a CLI. Auto tries Docker, then Kiri, then Podman.
+// Explicit Kiri selection can use the Docker CLI against the Kiri socket.
 func DetectOCIRuntime(pref, explicitSocket string) (cliBin string, envExtra []string, err error) {
 	checkRuntime := func(name string) (string, []string, bool) {
 		switch name {
@@ -87,12 +88,12 @@ func DetectOCIRuntime(pref, explicitSocket string) (cliBin string, envExtra []st
 		return "", nil, fmt.Errorf("requested OCI runtime %q not found", pref)
 	}
 
-	for _, candidate := range []string{"kiri", "docker", "podman"} {
+	for _, candidate := range []string{"docker", "kiri", "podman"} {
 		if bin, env, ok := checkRuntime(candidate); ok {
 			return bin, env, nil
 		}
 	}
-	return "", nil, fmt.Errorf("no OCI container runtime found (checked kiri, ~/.kiri/run/docker.sock, docker, podman)")
+	return "", nil, fmt.Errorf("no OCI container runtime found (checked docker, kiri, ~/.kiri/run/docker.sock, podman)")
 }
 
 // WriteOCISeccompProfile writes a Docker/Kiri-compatible seccomp profile blocking AF_VSOCK, io_uring_*, mount, ptrace, and kexec.
@@ -174,7 +175,9 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 			// ("invalid USER mode"). --userns host is accepted and matches omit.
 			usernsMode = "host"
 		default:
-			usernsMode = "private"
+			// Standard Docker Engine rejects `--userns private` (only `host` or omitting
+			// `--userns` is valid; daemon-level userns-remap still applies when omitted).
+			usernsMode = ""
 		}
 	}
 
@@ -183,31 +186,43 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		user = fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 	}
 
+	guestPath := "/opt/fusebox/shims:/home/sandbox/.local/bin"
+	for _, p := range spec.ExtraPathDirs {
+		if p != "" {
+			guestPath += ":" + p
+		}
+	}
+	guestPath += ":/usr/local/bin:/usr/bin:/bin"
+
 	args := []string{
 		"run", "-d", "--init",
 		"--name", containerName,
 		"--hostname", hn,
 		"--network", netMode,
-		"--userns", usernsMode,
+	}
+	if usernsMode != "" {
+		args = append(args, "--userns", usernsMode)
+	}
+	args = append(args,
 		"--user", user,
 		"--read-only",
 		"--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
 		"--cap-drop", "ALL",
 		"--security-opt", "no-new-privileges",
-		"--security-opt", "seccomp=" + seccompPath,
+		"--security-opt", "seccomp="+seccompPath,
 		"--pids-limit", strconv.Itoa(maxPIDs),
 		"--memory", fmt.Sprintf("%dm", memMB),
 		"--cpus", fmt.Sprintf("%.2f", cpus),
 		"--workdir", ws,
 		"-e", "HOME=/home/sandbox",
 		"-e", "TMPDIR=/tmp",
-		"-e", "PATH=/opt/fusebox/shims:/home/sandbox/.local/bin:/usr/local/bin:/usr/bin:/bin",
-		"-e", "TZ=" + tz,
-		"-e", bashproxy.EnvWorkspaceMount + "=" + ws,
-		"-e", bashproxy.EnvRealBash + "=/bin/bash",
+		"-e", "PATH="+guestPath,
+		"-e", "TZ="+tz,
+		"-e", bashproxy.EnvWorkspaceMount+"="+ws,
+		"-e", bashproxy.EnvRealBash+"=/bin/bash",
 		"-v", fmt.Sprintf("%s:%s:rw", spec.FUSEMountDir, ws),
 		"-v", fmt.Sprintf("%s:/opt/fusebox/shims:ro", stagedShimDir),
-	}
+	)
 
 	stagedHome := ""
 	if spec.SessionStateDir != "" {
@@ -255,7 +270,12 @@ func BuildOCIRunArgs(spec SessionSpec, containerName, seccompPath, stagedShimDir
 		args = append(args, "-e", k+"="+v)
 	}
 
-	args = append(args, image, "sleep", "infinity")
+	if len(spec.OCINetBridges) > 0 {
+		args = append(args, image, "/opt/fusebox/shims/proxy-bash", "--net-bridge")
+		args = append(args, spec.OCINetBridges...)
+	} else {
+		args = append(args, image, "sleep", "infinity")
+	}
 	return args
 }
 
@@ -268,7 +288,8 @@ func (d *OCIDriver) Start(ctx context.Context, spec SessionSpec) (Instance, erro
 	if err != nil {
 		return nil, err
 	}
-	// Docker contexts and sockets may also select Kiri when invoked as "docker".
+	// A Docker context or socket can point to Kiri. Probe the server when its
+	// identity determines the user namespace mode or the caller requested Kiri.
 	engine := filepath.Base(cliBin)
 	if engine == "docker" && (pref == "kiri" || spec.OCIUserns != "host") {
 		cmd := exec.CommandContext(ctx, cliBin, "version", "--format", "{{json .Server}}")

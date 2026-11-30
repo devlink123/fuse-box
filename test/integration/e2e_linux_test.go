@@ -5,6 +5,7 @@ package integration
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/devlink123/fuse-box/internal/agent"
 	"github.com/devlink123/fuse-box/internal/audit"
@@ -21,6 +23,7 @@ import (
 	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/sandbox"
+	"github.com/devlink123/fuse-box/internal/transport"
 )
 
 func TestMain(m *testing.M) {
@@ -54,16 +57,20 @@ func TestEndToEndCloudCodeWorkflowInsideIsolatedSandbox(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(claudeSrcDir, "CLAUDE.md"), []byte("Always verify build artifacts.\n"), 0600)
 	_ = os.WriteFile(filepath.Join(claudeSrcDir, ".credentials.json"), []byte(`{"oauth":"TOP_SECRET_HOST_CRED"}`), 0600)
 
-	// Build static proxy-bash binary so it runs cleanly inside pivot_root sandbox.
-	repoRoot, err := filepath.Abs("../..")
-	if err != nil {
-		t.Fatal(err)
-	}
-	buildCmd := exec.Command("go", "build", "-o", proxyBashBin, "./cmd/proxy-bash")
-	buildCmd.Dir = repoRoot
-	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
-	if out, bErr := buildCmd.CombinedOutput(); bErr != nil {
-		t.Fatalf("build proxy-bash failed: %v\n%s", bErr, string(out))
+	// Build static proxy-bash binary (or use pre-built FUSEBOX_TEST_PROXY_BASH when running cross-compiled binary).
+	if prebuilt := os.Getenv("FUSEBOX_TEST_PROXY_BASH"); prebuilt != "" {
+		proxyBashBin = prebuilt
+	} else {
+		repoRoot, err := filepath.Abs("../..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		buildCmd := exec.Command("go", "build", "-o", proxyBashBin, "./cmd/proxy-bash")
+		buildCmd.Dir = repoRoot
+		buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, bErr := buildCmd.CombinedOutput(); bErr != nil {
+			t.Fatalf("build proxy-bash failed: %v\n%s", bErr, string(out))
+		}
 	}
 
 	// Start a simulated web dev server on the Host PC.
@@ -106,7 +113,12 @@ func TestEndToEndCloudCodeWorkflowInsideIsolatedSandbox(t *testing.T) {
 	}
 	defer auditLogger.Close()
 
-	polEngine := policy.NewEngine(policy.DefaultConfig(), nil)
+	polCfg := policy.DefaultConfig()
+	polCfg.AllowedPorts = []int{devPort}
+	polEngine := policy.NewEngine(polCfg, nil)
+	if polEngine.IsPortAllowed("127.0.0.1", hostPrivatePort) {
+		t.Fatalf("expected unallowlisted port %d to be denied by default policy", hostPrivatePort)
+	}
 
 	hostAgent, err := agent.New(agent.Config{
 		ListenAddr:    "127.0.0.1:0",
@@ -262,5 +274,159 @@ print("E2E_WORKFLOW_ALL_PASSED")
 	}
 	if !sawDeniedFlash {
 		t.Fatalf("expected denied audit entry for unapproved openocd flash")
+	}
+}
+
+func TestEndToEndReverseConnectWithPinnedTLSInsideIsolatedSandbox(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); err != nil {
+		t.Skip("/dev/fuse unavailable")
+	}
+
+	tmp := t.TempDir()
+	hostProjectDir := filepath.Join(tmp, "host_pc_project")
+	stateRootDir := filepath.Join(tmp, "cloud_sessions")
+	proxyBashBin := filepath.Join(tmp, "bin", "proxy-bash")
+	if err := os.MkdirAll(hostProjectDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hostProjectDir, "hello.txt"), []byte("hello-reverse-pc\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if prebuilt := os.Getenv("FUSEBOX_TEST_PROXY_BASH"); prebuilt != "" {
+		proxyBashBin = prebuilt
+	} else {
+		repoRoot, err := filepath.Abs("../..")
+		if err != nil {
+			t.Fatal(err)
+		}
+		buildCmd := exec.Command("go", "build", "-o", proxyBashBin, "./cmd/proxy-bash")
+		buildCmd.Dir = repoRoot
+		if out, err := buildCmd.CombinedOutput(); err != nil {
+			t.Fatalf("build proxy-bash: %v\n%s", err, string(out))
+		}
+	}
+
+	// Start sandbox-side reverse listener with persistent self-signed TLS cert.
+	cert, fp, err := transport.LoadOrCreateListenCert(filepath.Join(tmp, "tls"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	revLn, err := transport.NewReverseListener(transport.ReverseListenerConfig{
+		ListenAddr: "127.0.0.1:0",
+		AuthToken:  "e2e-reverse-secret",
+		TLSConfig:  &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revAddr, err := revLn.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer revLn.Close()
+
+	// Start Host Agent in reverse-connect mode (no inbound port opened on the PC).
+	mapper, err := pathmap.NewMapper(pathmap.DefaultHostConfig(hostProjectDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	polCfg := policy.DefaultConfig()
+	polCfg.HostRoot = mapper.HostRoot()
+	polCfg.WorkspacePrefix = mapper.WorkspacePrefix()
+	ag, err := agent.New(agent.Config{
+		AuthToken:     "e2e-reverse-secret",
+		Mapper:        mapper,
+		Policy:        policy.NewEngine(polCfg, nil),
+		EnableWatcher: false,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ag.Close()
+
+	dialCtx, dialCancel := context.WithCancel(context.Background())
+	dialDone := make(chan error, 1)
+	go func() {
+		dialDone <- ag.Connect(dialCtx, transport.ReverseDialerConfig{
+			URL:      "wss://" + revAddr + protocol.ReversePath,
+			Security: transport.DialSecurity{Fingerprint: fp},
+			Backoffs: []time.Duration{0, 20 * time.Millisecond},
+		})
+	}()
+	defer func() {
+		dialCancel()
+		if err := <-dialDone; err != nil {
+			t.Errorf("agent Connect error: %v", err)
+		}
+	}()
+
+	// Fake upstream AI API server outside the isolated namespace to verify --ai-proxy via SandboxNetListener.
+	aiUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer NS_INJECTED_SECRET" {
+			http.Error(w, "missing injected auth", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte("AI_PROXY_NS_OK"))
+	}))
+	defer aiUpstream.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := sandbox.StartManagedSession(ctx, sandbox.OrchestratorConfig{
+		DriverName:       "namespace",
+		StateRootDir:     stateRootDir,
+		SessionID:        "e2e-reverse-01",
+		ReverseAcceptor:  revLn,
+		AuthToken:        "e2e-reverse-secret",
+		ProxyBashBin:     proxyBashBin,
+		GuestWorkspace:   "/workspace",
+		EnableSeccomp:    true,
+		InjectAgentGuide: true,
+		AIProxy: sandbox.AIProxyConfig{
+			Enabled:              true,
+			UpstreamURL:          aiUpstream.URL,
+			GuestPort:            18088,
+			AllowPrivateUpstream: true,
+			InjectHeaders:        map[string]string{"Authorization": "Bearer NS_INJECTED_SECRET"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartManagedSession (reverse): %v", err)
+	}
+	defer sess.Close()
+
+	var stdout, stderr bytes.Buffer
+	rc, err := sess.Instance.Exec(ctx, sandbox.ExecRequest{
+		Command: []string{"/usr/bin/python3", "-c", `
+import json, subprocess, urllib.request
+with open("/workspace/hello.txt") as f:
+    assert f.read() == "hello-reverse-pc\n"
+with open("/workspace/from_sandbox.txt", "w") as f:
+    f.write("reverse-write-ok\n")
+info = json.load(open("/opt/fusebox/run/session-info.json"))
+assert info["session_id"] == "e2e-reverse-01" and info["workspace_mount"] == "/workspace", info
+guide = open("/opt/fusebox/AGENT_GUIDE.md").read()
+assert "fusebox-logs" in guide and "EFBIG" in guide, guide
+claude_md = open("/home/sandbox/.claude/CLAUDE.md").read()
+assert "/opt/fusebox/AGENT_GUIDE.md" in claude_md, claude_md
+with urllib.request.urlopen("http://127.0.0.1:18088/v1/messages", timeout=5) as resp:
+    assert resp.read().decode() == "AI_PROXY_NS_OK"
+r = subprocess.run(["bash", "-c", "python3 -c 'print(40+2)'"], cwd="/workspace", capture_output=True, text=True)
+assert r.returncode == 0 and "42" in r.stdout, r.stderr
+lg = subprocess.run(["fusebox-logs"], cwd="/workspace", capture_output=True, text=True)
+assert lg.returncode == 0 and "VPID" in lg.stdout, lg.stderr
+print("REVERSE_E2E_OK")
+`},
+		Cwd:    "/workspace",
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err != nil || rc != 0 || !strings.Contains(stdout.String(), "REVERSE_E2E_OK") {
+		t.Fatalf("reverse sandbox exec failed (rc=%d err=%v)\nSTDOUT:\n%s\nSTDERR:\n%s", rc, err, stdout.String(), stderr.String())
+	}
+	got, err := os.ReadFile(filepath.Join(hostProjectDir, "from_sandbox.txt"))
+	if err != nil || string(got) != "reverse-write-ok\n" {
+		t.Fatalf("expected from_sandbox.txt on PC, got %q err=%v", string(got), err)
 	}
 }

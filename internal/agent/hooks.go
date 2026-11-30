@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"net"
 	"time"
 )
 
@@ -28,6 +29,8 @@ type PolicyChecker interface {
 	CheckExec(ctx context.Context, sessionID, command string, argv []string, cwd string) (rewrittenCmd string, err error)
 	FilterEnv(callerEnv map[string]string) map[string]string
 	IsPortAllowed(host string, port int) bool
+	IsPortAllowedFrom(host string, port int, src net.IP) bool
+	IsSourceAllowed(src net.IP) bool
 }
 
 type AuditRecorder interface {
@@ -54,6 +57,10 @@ func (allowAllPolicy) FilterEnv(callerEnv map[string]string) map[string]string {
 func (allowAllPolicy) IsPortAllowed(host string, _ int) bool {
 	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
+func (allowAllPolicy) IsPortAllowedFrom(host string, port int, _ net.IP) bool {
+	return allowAllPolicy{}.IsPortAllowed(host, port)
+}
+func (allowAllPolicy) IsSourceAllowed(net.IP) bool { return true }
 
 type noopAuditor struct{}
 

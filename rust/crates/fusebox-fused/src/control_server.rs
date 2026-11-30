@@ -98,6 +98,18 @@ async fn handle_conn(ctrl: Arc<Controller>, stream: UnixStream) {
         }
         control::OP_AUDIT_REPORT => forward_audit_report(&ctrl, &req, &mut out).await,
         control::OP_VPROC_READ => vproc_read(&ctrl, &req, &mut out).await,
+        control::OP_SET_VENUE_CONFIG => {
+            if let Some(cfg) = req.venue_config {
+                ctrl.set_venue_config(cfg);
+                out.send(&ControlStreamFrame::kind(control::KIND_OK)).await;
+            } else {
+                out.send(&ControlStreamFrame::error(
+                    Errno::Inval.as_str(),
+                    "venue_config is required",
+                ))
+                .await;
+            }
+        }
         _ => {
             out.send(&ControlStreamFrame::error(
                 Errno::NotSup.as_str(),

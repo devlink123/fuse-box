@@ -7,9 +7,11 @@ import (
 )
 
 const (
-	Version        = "v1"
-	Subprotocol    = "fusebox.v1"
-	TunnelPath     = "/v1/tunnel"
+	Version     = "v1"
+	Subprotocol = "fusebox.v1"
+	TunnelPath  = "/v1/tunnel"
+	// ReversePath is served by `fusebox-sandbox --listen`; `fusebox-agent connect` dials it outbound.
+	ReversePath    = "/v1/reverse"
 	JSONRPCVersion = "2.0"
 
 	DefaultMaxChunkBytes       = 256 * 1024
@@ -71,11 +73,13 @@ const (
 	MethodFSRename     = "fs.rename"
 	MethodFSReadLink   = "fs.read_link"
 	MethodFSSymlink    = "fs.symlink"
+	MethodFSLink       = "fs.link"
 	MethodFSSetMode    = "fs.set_mode"
 	MethodFSWatchEvent = "fs.watch_event"
 
 	MethodExecStart  = "exec.start"
 	MethodExecStatus = "exec.status"
+	MethodExecLogs   = "exec.logs"
 	MethodExecStdin  = "exec.stdin"
 	MethodExecSignal = "exec.signal"
 	MethodExecList   = "exec.list"
@@ -162,18 +166,57 @@ type SessionOpenRequest struct {
 	WorkspaceMount string `json:"workspace_mount"`
 }
 
+// ExecVenueConfig carries static and dynamic execution-venue rules negotiated between host and guest.
+type ExecVenueConfig struct {
+	DefaultPhase          string   `yaml:"default_phase,omitempty" json:"default_phase,omitempty"`
+	AIAgentPrefixes       []string `yaml:"ai_agent_prefixes,omitempty" json:"ai_agent_prefixes,omitempty"`
+	ContainerOnlyTools    []string `yaml:"container_only_tools,omitempty" json:"container_only_tools,omitempty"`
+	ContainerOnlyPrefixes []string `yaml:"container_only_prefixes,omitempty" json:"container_only_prefixes,omitempty"`
+	HostLocalTools        []string `yaml:"host_local_tools,omitempty" json:"host_local_tools,omitempty"`
+	HostLocalPrefixes     []string `yaml:"host_local_prefixes,omitempty" json:"host_local_prefixes,omitempty"`
+	IsolateSessionHome    *bool    `yaml:"isolate_session_home,omitempty" json:"isolate_session_home,omitempty"`
+	AllowGlobalPkgInstall bool     `yaml:"allow_global_pkg_install,omitempty" json:"allow_global_pkg_install,omitempty"`
+	PassHostEnvKeys       []string `yaml:"pass_host_env_keys,omitempty" json:"pass_host_env_keys,omitempty"`
+}
+
 type Capabilities struct {
-	ProtocolVersion     string   `json:"protocol_version"`
-	HostOS              string   `json:"host_os"`
-	HostArch            string   `json:"host_arch"`
-	CaseSensitive       bool     `json:"case_sensitive"`
-	WindowsSemantics    bool     `json:"windows_semantics"`
-	MaxChunkBytes       int      `json:"max_chunk_bytes"`
-	SmallFileMaxBytes   int      `json:"small_file_max_bytes"`
-	LargeFileGuardBytes int64    `json:"large_file_guard_bytes"`
-	MaxExecOutputBytes  int      `json:"max_exec_output_bytes"`
-	SupportedShells     []string `json:"supported_shells"`
-	SupportsPTY         bool     `json:"supports_pty,omitempty"`
+	ProtocolVersion        string           `json:"protocol_version"`
+	HostOS                 string           `json:"host_os"`
+	HostArch               string           `json:"host_arch"`
+	CaseSensitive          bool             `json:"case_sensitive"`
+	WindowsSemantics       bool             `json:"windows_semantics"`
+	MaxChunkBytes          int              `json:"max_chunk_bytes"`
+	SmallFileMaxBytes      int              `json:"small_file_max_bytes"`
+	LargeFileGuardBytes    int64            `json:"large_file_guard_bytes"`
+	LargeFileGuardExtBytes map[string]int64 `json:"large_file_guard_ext_bytes,omitempty"`
+	MaxExecOutputBytes     int              `json:"max_exec_output_bytes"`
+	SupportedShells        []string         `json:"supported_shells"`
+	SupportsPTY            bool             `json:"supports_pty,omitempty"`
+	AllowedPorts           []int            `json:"allowed_ports,omitempty"`
+	AllowAllLocalPorts     bool             `json:"allow_all_local_ports,omitempty"`
+	ExecVenue              *ExecVenueConfig `json:"exec_venue,omitempty"`
+}
+
+// SessionInfo is staged read-only (secret-free) at /opt/fusebox/run/session-info.json
+// so shims and AI agent prompt generators can adapt to host capabilities automatically.
+type SessionInfo struct {
+	SessionID              string           `json:"session_id"`
+	Driver                 string           `json:"driver,omitempty"`
+	OCINetwork             string           `json:"oci_network,omitempty"`
+	WorkspaceMount         string           `json:"workspace_mount"`
+	HostOS                 string           `json:"host_os"`
+	HostArch               string           `json:"host_arch"`
+	WindowsSemantics       bool             `json:"windows_semantics"`
+	CaseSensitive          bool             `json:"case_sensitive"`
+	SupportedShells        []string         `json:"supported_shells"`
+	SupportsPTY            bool             `json:"supports_pty"`
+	LargeFileGuardBytes    int64            `json:"large_file_guard_bytes"`
+	LargeFileGuardExtBytes map[string]int64 `json:"large_file_guard_ext_bytes,omitempty"`
+	AllowedPorts           []int            `json:"allowed_ports,omitempty"`
+	AllowAllLocalPorts     bool             `json:"allow_all_local_ports,omitempty"`
+	ForwardedPorts         []string         `json:"forwarded_ports,omitempty"`
+	Phase                  string           `json:"phase"`
+	AgentGuidePath         string           `json:"agent_guide_path,omitempty"`
 }
 
 type HostMetrics struct {
@@ -379,6 +422,11 @@ type SymlinkRequest struct {
 	Target string `json:"target"`
 }
 
+type LinkRequest struct {
+	OldPath string `json:"old_path"`
+	NewPath string `json:"new_path"`
+}
+
 type SetModeRequest struct {
 	Path string `json:"path"`
 	Mode uint32 `json:"mode"`
@@ -447,6 +495,27 @@ type ExecStatusResponse struct {
 	StartedAtNs int64  `json:"started_at_ns,omitempty"`
 	Command     string `json:"command,omitempty"`
 	Cwd         string `json:"cwd,omitempty"`
+}
+
+type ExecLogsRequest struct {
+	ExecID    string `json:"exec_id,omitempty"`
+	HostPID   int    `json:"host_pid,omitempty"`
+	TailBytes int    `json:"tail_bytes,omitempty"`
+	Stream    string `json:"stream,omitempty"` // "", "both", "stdout", "stderr"
+}
+
+type ExecLogsResponse struct {
+	Found           bool   `json:"found"`
+	ExecID          string `json:"exec_id,omitempty"`
+	HostPID         int    `json:"host_pid,omitempty"`
+	Running         bool   `json:"running"`
+	ExitCode        int    `json:"exit_code"`
+	Command         string `json:"command,omitempty"`
+	Cwd             string `json:"cwd,omitempty"`
+	Stdout          []byte `json:"stdout,omitempty"`
+	Stderr          []byte `json:"stderr,omitempty"`
+	StdoutTruncated bool   `json:"stdout_truncated,omitempty"`
+	StderrTruncated bool   `json:"stderr_truncated,omitempty"`
 }
 
 type ExecStdinRequest struct {

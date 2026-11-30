@@ -297,3 +297,67 @@ func TestLiveFUSEChmodPlusXWindowsSemanticsLinuxHost(t *testing.T) {
 		t.Fatalf("access X_OK via FUSE: %v", err)
 	}
 }
+
+func TestLiveFUSEHardlinkRenameBufferedWriteOExclAndLargeChunk(t *testing.T) {
+	hostDir, mountDir, _, cleanup := startPOSIXLiveMount(t)
+	defer cleanup()
+
+	// 1. Hardlink (fs.link) via live FUSE mount.
+	srcHost := filepath.Join(hostDir, "orig.txt")
+	if err := os.WriteFile(srcHost, []byte("hardlink-body\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(mountDir, "orig.txt"), filepath.Join(mountDir, "hard.txt")); err != nil {
+		t.Fatalf("os.Link over FUSE: %v", err)
+	}
+	gotHard, err := os.ReadFile(filepath.Join(hostDir, "hard.txt"))
+	if err != nil || string(gotHard) != "hardlink-body\n" {
+		t.Fatalf("hardlink host content=%q err=%v", string(gotHard), err)
+	}
+
+	// 2. Rename while writeBufHandle is open commits to NEW path, not resurrected old path!
+	oldMnt := filepath.Join(mountDir, "before_rename.txt")
+	newMnt := filepath.Join(mountDir, "after_rename.txt")
+	f, err := os.OpenFile(oldMnt, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		t.Fatalf("open create: %v", err)
+	}
+	if _, err := f.Write([]byte("renamed-payload\n")); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := os.Rename(oldMnt, newMnt); err != nil {
+		_ = f.Close()
+		t.Fatalf("rename open file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close renamed buffered handle: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(hostDir, "before_rename.txt")); !os.IsNotExist(err) {
+		t.Fatalf("old path resurrected after rename+flush: err=%v", err)
+	}
+	if gotNew, err := os.ReadFile(filepath.Join(hostDir, "after_rename.txt")); err != nil || string(gotNew) != "renamed-payload\n" {
+		t.Fatalf("new path content=%q err=%v", string(gotNew), err)
+	}
+
+	// 3. Atomic O_EXCL must return EEXIST on existing file.
+	exF, err := os.OpenFile(newMnt, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err == nil {
+		_ = exF.Close()
+		t.Fatalf("expected O_EXCL on existing file to fail")
+	}
+	if !os.IsExist(err) {
+		t.Fatalf("expected EEXIST for O_EXCL, got: %v", err)
+	}
+
+	// 4. Buffered write exceeding MaxChunkBytes (256 KiB) chunks cleanly over open/write_at.
+	big := bytes.Repeat([]byte("A"), 320*1024)
+	bigMnt := filepath.Join(mountDir, "big_buffered.bin")
+	if err := os.WriteFile(bigMnt, big, 0644); err != nil {
+		t.Fatalf("write >256KiB buffered file: %v", err)
+	}
+	hostBig, err := os.ReadFile(filepath.Join(hostDir, "big_buffered.bin"))
+	if err != nil || !bytes.Equal(hostBig, big) {
+		t.Fatalf("large buffered write mismatch: len=%d err=%v", len(hostBig), err)
+	}
+}

@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/devlink123/fuse-box/internal/protocol"
 )
 
 func buildShellCommand(shellPref, command string, argv []string) *exec.Cmd {
@@ -34,10 +36,29 @@ func buildWindowsCommand(shellPref, command string, argv []string, interactive b
 		return exec.Command(findPowerShell(), pwshArgs()...)
 	default:
 		if gitBash := findGitBash(); gitBash != "" {
-			return exec.Command(gitBash, "-lc", command)
+			// Use non-login `-c` so user ~/.bash_profile does not pollute isolated session env.
+			return exec.Command(gitBash, "-c", command)
+		}
+		if shellPref == "bash" || needsPosixBash(command) {
+			cmd := exec.Command("bash", "-c", command)
+			cmd.Err = protocol.NewErrnoError(protocol.ErrnoNOTSUP, "bash shell requested/required on Windows host, but Git Bash was not found")
+			return cmd
 		}
 		return exec.Command(findPowerShell(), pwshArgs()...)
 	}
+}
+
+func needsPosixBash(command string) bool {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return false
+	}
+	for _, marker := range []string{"&&", "||", "<<", "$(", "`", "export ", "set -", "2>&1", ">/dev/null"} {
+		if strings.Contains(trimmed, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func prefersPowerShell(command string) bool {

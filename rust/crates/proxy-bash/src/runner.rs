@@ -20,6 +20,7 @@ use signal_hook::iterator::Signals;
 use crate::shell::{self, ParsedShellArgs};
 use crate::sysvirt;
 use crate::term;
+use crate::venue::{self, VenueConfig, VenueInput, VenueKind};
 
 pub const ENV_CONTROL_SOCK: &str = "FUSEBOX_CONTROL_SOCK";
 pub const ENV_WORKSPACE_MOUNT: &str = "FUSEBOX_WORKSPACE";
@@ -57,6 +58,7 @@ pub struct Runner {
     pub real_bash: String,
     /// `FUSEBOX_FORCE_PTY=1`: attach every pushed-down command to a host pseudo-terminal.
     pub force_pty: bool,
+    pub allow_local_fallback: bool,
 }
 
 /// Per-call terminal state.
@@ -114,11 +116,19 @@ impl Runner {
                 .map(|c| c.to_string())
                 .unwrap_or_default();
         }
+        let allow_local_fallback = shell::lookup_env(env, venue::ENV_ALLOW_LOCAL_FALLBACK)
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
         Runner {
             control_sock: get(ENV_CONTROL_SOCK),
             workspace_mount: ws,
             real_bash,
             force_pty: shell::env_forces_pty(env),
+            allow_local_fallback,
         }
     }
 
@@ -135,7 +145,23 @@ impl Runner {
         }
         let inv = Invocation::detect(force_pty);
         if self.control_sock.is_empty() {
-            return self.exec_local_bash(args, cwd, Stdio::inherit());
+            let env_allow =
+                shell::lookup_env(env, venue::ENV_ALLOW_LOCAL_FALLBACK).is_some_and(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                });
+            if self.allow_local_fallback || env_allow {
+                if is_shell {
+                    return self.exec_local_bash(args, cwd, Stdio::inherit());
+                }
+                return self.exec_local_tool(&invoked_as, args, cwd, env, Stdio::inherit());
+            }
+            eprintln!(
+                "fusebox: FUSEBOX_CONTROL_SOCK is not set; refusing unrestricted local execution"
+            );
+            return 126;
         }
         if is_shell {
             return self.run_as_shell(args, cwd, env, inv);
@@ -192,6 +218,15 @@ impl Runner {
         }
     }
 
+    fn resolve_venue_config(&self, env: &Env) -> VenueConfig {
+        let remote = if !self.control_sock.is_empty() {
+            self.fetch_snapshot().ok().and_then(|s| s.venue_config)
+        } else {
+            None
+        };
+        VenueConfig::merge(&self.workspace_mount, remote.as_ref(), env)
+    }
+
     fn run_shim_tool(
         &self,
         tool: &str,
@@ -205,17 +240,51 @@ impl Runner {
                 return rc;
             }
         }
+        let vcfg = self.resolve_venue_config(env);
+        let decision = venue::classify_venue(
+            &VenueInput {
+                tool: Some(tool),
+                argv: args,
+                command_str: "",
+                cwd,
+                env,
+                has_shell_meta: false,
+                directives: &[],
+            },
+            &vcfg,
+        );
+        match decision.venue {
+            VenueKind::Reject => {
+                eprintln!("{}", decision.reject_message);
+                return 126;
+            }
+            VenueKind::Container => {
+                return self.exec_local_tool(tool, args, cwd, env, Stdio::inherit());
+            }
+            VenueKind::Host => {}
+        }
+
         let mut parts = vec![tool.to_string()];
         parts.extend(args.iter().map(|a| shell::shell_quote(a)));
         let full = parts.join(" ");
         let (v_cwd, inside) = self.guest_dir_to_virtual(cwd);
         let v_cwd = if inside { v_cwd } else { "/".into() };
-        let mut argv = vec![tool.to_string()];
-        argv.extend_from_slice(args);
+        let argv = if decision.direct_argv.is_empty() {
+            let mut v = vec![tool.to_string()];
+            v.extend_from_slice(args);
+            v
+        } else {
+            decision.direct_argv
+        };
+        let shell_mode = if decision.preferred_shell.is_empty() {
+            "none"
+        } else {
+            decision.preferred_shell.as_str()
+        };
         if inv.wants_pty(&argv, false) {
-            return self.exec_remote_pty(&full, &argv, &v_cwd, env, inv);
+            return self.exec_remote_pty_with(&full, &argv, &v_cwd, env, &vcfg, shell_mode, inv);
         }
-        self.exec_remote(&full, &argv, &v_cwd, env, true)
+        self.exec_remote_with(&full, &argv, &v_cwd, env, &vcfg, shell_mode, true)
     }
 
     fn send_audit_report(&self, report: &AuditReportNotification) {
@@ -286,45 +355,89 @@ impl Runner {
             }
         }
 
-        let (v_cwd, inside) = self.guest_dir_to_virtual(cwd);
-        let should_push = inside
-            || trimmed.contains(&self.workspace_mount)
-            || shell::leading_toolchain_needs_push_down(trimmed);
+        let vcfg = self.resolve_venue_config(env);
+        let has_meta = shell::has_complex_shell_syntax(trimmed);
+        let decision = venue::classify_venue(
+            &VenueInput {
+                tool: None,
+                argv: &[],
+                command_str: trimmed,
+                cwd,
+                env,
+                has_shell_meta: has_meta,
+                directives,
+            },
+            &vcfg,
+        );
         let use_pty = inv.wants_pty(&shell::simple_fields(trimmed), interactive_hint);
 
-        if !should_push {
-            let stdin = if use_pty && stdin_available {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            };
-            if let Some(orig) = orig_args.filter(|a| !a.is_empty()) {
-                return self.exec_local_bash(orig, cwd, stdin);
+        match decision.venue {
+            VenueKind::Reject => {
+                eprintln!("{}", decision.reject_message);
+                return 126;
             }
-            let mut local = directives.to_vec();
-            local.push(command.to_string());
-            let local_cmd = if directives.is_empty() {
-                command.to_string()
-            } else {
-                local.join("\n")
-            };
-            return self.exec_local_bash(&["-c".to_string(), local_cmd], cwd, stdin);
+            VenueKind::Container => {
+                let stdin = if use_pty && stdin_available {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                };
+                if let Some(orig) = orig_args.filter(|a| !a.is_empty()) {
+                    return self.exec_local_bash(orig, cwd, stdin);
+                }
+                let mut local = directives.to_vec();
+                local.push(command.to_string());
+                let local_cmd = if directives.is_empty() {
+                    command.to_string()
+                } else {
+                    local.join("\n")
+                };
+                return self.exec_local_bash(&["-c".to_string(), local_cmd], cwd, stdin);
+            }
+            VenueKind::Host => {}
         }
+
+        let (v_cwd, inside) = self.guest_dir_to_virtual(cwd);
         let v_cwd = if inside { v_cwd } else { "/".into() };
 
         let mut remote = command.to_string();
-        if !directives.is_empty()
-            && (shell::has_complex_shell_syntax(trimmed)
-                || shell::has_non_errexit_directive(directives))
-        {
+        if !directives.is_empty() && (has_meta || shell::has_non_errexit_directive(directives)) {
             let mut all = directives.to_vec();
             all.push(command.to_string());
             remote = all.join("\n");
         }
+        let mut shell_mode = if decision.preferred_shell.is_empty() {
+            "auto"
+        } else {
+            decision.preferred_shell.as_str()
+        };
+        let direct_argv: Vec<String> =
+            if decision.use_direct_argv && !decision.direct_argv.is_empty() {
+                shell_mode = "none";
+                decision.direct_argv
+            } else {
+                Vec::new()
+            };
         if use_pty {
-            return self.exec_remote_pty(&remote, &[], &v_cwd, env, inv);
+            return self.exec_remote_pty_with(
+                &remote,
+                &direct_argv,
+                &v_cwd,
+                env,
+                &vcfg,
+                shell_mode,
+                inv,
+            );
         }
-        self.exec_remote(&remote, &[], &v_cwd, env, stdin_available)
+        self.exec_remote_with(
+            &remote,
+            &direct_argv,
+            &v_cwd,
+            env,
+            &vcfg,
+            shell_mode,
+            stdin_available,
+        )
     }
 
     pub fn guest_dir_to_virtual(&self, cwd: &str) -> (String, bool) {
@@ -372,20 +485,22 @@ impl Runner {
         }
     }
 
-    fn exec_request(
+    fn exec_request_with(
         &self,
         command: &str,
         argv: &[String],
         v_cwd: &str,
         env: &Env,
+        vcfg: &VenueConfig,
+        shell_mode: &str,
         idem_prefix: &str,
     ) -> ControlRequest {
         let mut req = ControlRequest::op(control::OP_EXEC_RUN);
         req.command = command.to_string();
         req.argv = argv.to_vec();
         req.cwd = v_cwd.to_string();
-        req.env = shell::host_env(env);
-        req.shell = "auto".into();
+        req.env = venue::filter_and_classify_guest_env(env, vcfg);
+        req.shell = shell_mode.into();
         req.idempotency_key = format!("{idem_prefix}{}", uuid::Uuid::new_v4());
         req
     }
@@ -400,6 +515,22 @@ impl Runner {
         env: &Env,
         stdin_available: bool,
     ) -> i32 {
+        let vcfg = VenueConfig::defaults(&self.workspace_mount);
+        self.exec_remote_with(command, argv, v_cwd, env, &vcfg, "auto", stdin_available)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_remote_with(
+        &self,
+        command: &str,
+        argv: &[String],
+        v_cwd: &str,
+        env: &Env,
+        vcfg: &VenueConfig,
+        shell_mode: &str,
+        stdin_available: bool,
+    ) -> i32 {
+        let req = self.exec_request_with(command, argv, v_cwd, env, vcfg, shell_mode, "pbash-");
         let conn = match self.dial() {
             Ok(c) => c,
             Err(e) => {
@@ -407,10 +538,7 @@ impl Runner {
                 return 126;
             }
         };
-        let session = match Session::start(
-            conn,
-            &self.exec_request(command, argv, v_cwd, env, "pbash-"),
-        ) {
+        let session = match Session::start(conn, &req) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("fusebox: failed to send exec request: {e}");
@@ -452,6 +580,21 @@ impl Runner {
         env: &Env,
         inv: Invocation,
     ) -> i32 {
+        let vcfg = VenueConfig::defaults(&self.workspace_mount);
+        self.exec_remote_pty_with(command, argv, v_cwd, env, &vcfg, "auto", inv)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_remote_pty_with(
+        &self,
+        command: &str,
+        argv: &[String],
+        v_cwd: &str,
+        env: &Env,
+        vcfg: &VenueConfig,
+        shell_mode: &str,
+        inv: Invocation,
+    ) -> i32 {
         let conn = match self.dial() {
             Ok(c) => c,
             Err(e) => {
@@ -465,7 +608,8 @@ impl Runner {
             .or_else(|| std::env::var("TERM").ok())
             .unwrap_or_default();
         let (rows, cols) = inv.terminal_size();
-        let mut req = self.exec_request(command, argv, v_cwd, env, "pbash-pty-");
+        let mut req =
+            self.exec_request_with(command, argv, v_cwd, env, vcfg, shell_mode, "pbash-pty-");
         req.pty = Some(PtyOptions {
             rows,
             cols,
@@ -510,6 +654,75 @@ impl Runner {
         match rc {
             Some(code) => session.adjust_exit(code),
             None => session.lost("\r\n"),
+        }
+    }
+
+    pub fn exec_local_tool(
+        &self,
+        tool: &str,
+        args: &[String],
+        cwd: &str,
+        env: &Env,
+        stdin: Stdio,
+    ) -> i32 {
+        let self_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let mut clean_path = String::new();
+        let mut filtered_env: Vec<(String, String)> = Vec::with_capacity(env.len());
+        let mut saw_path = false;
+        for (k, v) in env {
+            if k == "PATH" {
+                saw_path = true;
+                let kept: Vec<&str> = v
+                    .split(':')
+                    .filter(|p| {
+                        !p.is_empty()
+                            && *p != "/opt/fusebox/shims"
+                            && self_dir.as_deref() != Some(std::path::Path::new(p))
+                    })
+                    .collect();
+                clean_path = kept.join(":");
+                filtered_env.push((k.clone(), clean_path.clone()));
+            } else {
+                filtered_env.push((k.clone(), v.clone()));
+            }
+        }
+        if !saw_path {
+            clean_path = "/usr/local/bin:/usr/bin:/bin".into();
+            filtered_env.push(("PATH".into(), clean_path.clone()));
+        }
+        let bin = if tool.contains('/') {
+            tool.to_string()
+        } else {
+            let mut found = String::new();
+            for dir in clean_path.split(':') {
+                if dir.is_empty() {
+                    continue;
+                }
+                let cand = std::path::Path::new(dir).join(tool);
+                if std::fs::metadata(&cand).is_ok_and(|m| !m.is_dir()) {
+                    found = cand.to_string_lossy().into_owned();
+                    break;
+                }
+            }
+            found
+        };
+        if bin.is_empty() {
+            eprintln!("{tool}: command not found");
+            return 127;
+        }
+        let mut cmd = Command::new(&bin);
+        cmd.args(args).stdin(stdin).env_clear().envs(filtered_env);
+        if !cwd.is_empty() {
+            cmd.current_dir(cwd);
+        }
+        match cmd.status() {
+            Ok(st) => st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0)),
+            Err(e) => {
+                eprintln!("{tool}: {e}");
+                127
+            }
         }
     }
 

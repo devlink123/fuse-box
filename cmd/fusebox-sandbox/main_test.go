@@ -139,3 +139,118 @@ func TestParseBindRWExplicit(t *testing.T) {
 		t.Fatalf("rw bind: %+v", m)
 	}
 }
+
+func TestParseSandboxCLIArgsHostAgentFlags(t *testing.T) {
+	// Default: --mount-host-agents is true.
+	defOpts, err := parseSandboxCLIArgs([]string{"bash"})
+	if err != nil {
+		t.Fatalf("default parse: %v", err)
+	}
+	if defOpts.Driver != "auto" {
+		t.Fatalf("expected --driver to default to auto, got %q", defOpts.Driver)
+	}
+	if !defOpts.MountHostAgents {
+		t.Fatalf("expected --mount-host-agents to default to true")
+	}
+	defCfg, err := defOpts.OrchestratorConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defCfg.DisableAutoMountHostAgents {
+		t.Fatalf("expected DisableAutoMountHostAgents=false by default")
+	}
+
+	// Explicit opt-out + explicit --agent-bind.
+	opts, err := parseSandboxCLIArgs([]string{
+		"-mount-host-agents=false",
+		"-agent-bind", "claude=/opt/host/claude",
+		"-agent-bind", "codex=/opt/host/codex",
+		"claude", "--version",
+	})
+	if err != nil {
+		t.Fatalf("parseSandboxCLIArgs: %v", err)
+	}
+	if opts.MountHostAgents {
+		t.Fatalf("expected MountHostAgents=false")
+	}
+	if len(opts.HostAgentBinds) != 2 || opts.HostAgentBinds[0].Name != "claude" || opts.HostAgentBinds[0].HostPath != "/opt/host/claude" {
+		t.Fatalf("unexpected HostAgentBinds: %+v", opts.HostAgentBinds)
+	}
+	cfg, err := opts.OrchestratorConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.DisableAutoMountHostAgents || len(cfg.HostAgentBinds) != 2 {
+		t.Fatalf("unexpected OrchestratorConfig: disable=%v binds=%+v", cfg.DisableAutoMountHostAgents, cfg.HostAgentBinds)
+	}
+
+	if _, err := parseSandboxCLIArgs([]string{"-agent-bind", "missing-equals"}); err == nil {
+		t.Fatalf("expected invalid --agent-bind to fail")
+	}
+}
+
+func TestParseSandboxCLIArgsReverseListen(t *testing.T) {
+	opts, err := parseSandboxCLIArgs([]string{"-listen", "0.0.0.0:8765", "-token", "t1", "claude"})
+	if err != nil {
+		t.Fatalf("parse -listen: %v", err)
+	}
+	if opts.Listen != "0.0.0.0:8765" || !opts.ListenTLS {
+		t.Fatalf("unexpected listen opts: %+v", opts)
+	}
+
+	// Mutual exclusion and TLS flag checks.
+	badCases := [][]string{
+		{"-listen", "0.0.0.0:8765", "-server", "ws://127.0.0.1:8765/v1/tunnel"},
+		{"-listen", "0.0.0.0:8765", "-tls-cert", "/tmp/c.pem"},
+		{"-listen", "0.0.0.0:8765", "-tls-key", "/tmp/k.pem"},
+		{"-listen", "0.0.0.0:8765", "-listen-tls=false", "-tls-cert", "/tmp/c.pem", "-tls-key", "/tmp/k.pem"},
+		{"-tls-cert", "/tmp/c.pem", "-tls-key", "/tmp/k.pem"},
+	}
+	for _, args := range badCases {
+		if _, err := parseSandboxCLIArgs(args); err == nil {
+			t.Errorf("expected parse error for args %v", args)
+		}
+	}
+
+	bannerTLS := reverseBanner("0.0.0.0:8765", "[::]:8765", true, "sha256:abcd", "gen-tok", true)
+	if !strings.Contains(bannerTLS, "wss://<this-host>:8765/v1/reverse") ||
+		!strings.Contains(bannerTLS, "--server-fingerprint sha256:abcd") ||
+		!strings.Contains(bannerTLS, "--token gen-tok") {
+		t.Fatalf("unexpected TLS banner:\n%s", bannerTLS)
+	}
+
+	bannerPlain := reverseBanner("192.168.1.5:8765", "192.168.1.5:8765", false, "", "user-tok", false)
+	if !strings.Contains(bannerPlain, "ws://192.168.1.5:8765/v1/reverse") ||
+		strings.Contains(bannerPlain, "user-tok") ||
+		!strings.Contains(bannerPlain, "WARNING") {
+		t.Fatalf("unexpected plaintext banner:\n%s", bannerPlain)
+	}
+}
+
+func TestParseSandboxCLIArgsAIProxy(t *testing.T) {
+	t.Setenv("TEST_AI_KEY", "secret-val-99")
+	opts, err := parseSandboxCLIArgs([]string{
+		"-driver", "kiri",
+		"-oci-network", "none",
+		"-ai-proxy-upstream", "https://open.bigmodel.cn/api/anthropic",
+		"-ai-proxy-port", "19090",
+		"-ai-proxy-allow-host", "cdn.bigmodel.cn",
+		"-ai-proxy-header", "Authorization=env:TEST_AI_KEY",
+		"-ai-proxy-allow-private",
+		"-inject-agent-guide",
+		"claude",
+	})
+	if err != nil {
+		t.Fatalf("parseSandboxCLIArgs: %v", err)
+	}
+	cfg, err := opts.OrchestratorConfig()
+	if err != nil {
+		t.Fatalf("OrchestratorConfig: %v", err)
+	}
+	if !cfg.AIProxy.Enabled || cfg.AIProxy.UpstreamURL != "https://open.bigmodel.cn/api/anthropic" || cfg.AIProxy.GuestPort != 19090 {
+		t.Fatalf("unexpected AIProxy cfg: %+v", cfg.AIProxy)
+	}
+	if cfg.AIProxy.InjectHeaders["Authorization"] != "secret-val-99" || !cfg.AIProxy.AllowPrivateUpstream || !cfg.InjectAgentGuide {
+		t.Fatalf("unexpected AIProxy headers/flags: %+v inject=%v", cfg.AIProxy, cfg.InjectAgentGuide)
+	}
+}

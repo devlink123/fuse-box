@@ -108,7 +108,9 @@ func ToSyscallErrno(err error) syscall.Errno {
 	case ErrnoNOSPC:
 		return syscall.ENOSPC
 	case ErrnoCANCELED:
-		return syscall.ECANCELED
+		// Linux FUSE expects EINTR for interrupted requests (FUSE_INTERRUPT, e.g. Go SIGURG preemption)
+		// so SA_RESTART / ignoringEINTR retries transparently instead of surfacing ECANCELED.
+		return syscall.EINTR
 	case ErrnoNOTSUP:
 		return syscall.EOPNOTSUPP
 	case ErrnoEXDEV:

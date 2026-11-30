@@ -40,12 +40,19 @@ type ClientConfig struct {
 	TLSConfig           *tls.Config
 	MaxInFlight         int
 	SimulatedRTT        time.Duration
-	RetryBackoffs       []time.Duration // default: [0s, 1s, 3s] per design doc
+	RetryBackoffs       []time.Duration // default: [0s, 1s, 3s, 6s, 15s, 30s] (~55-60s bounded grace)
+	GracePeriod         time.Duration   // optional max reconnect window; 0 uses sum of RetryBackoffs
 	DialTimeout         time.Duration
 	RequestHandler      RequestHandler
 	NotificationHandler NotificationHandler
 	OnConnect           func(ctx context.Context, peer *Peer, isReconnect bool) error
 	OnExpire            func(err error)
+	// Acceptor switches the Client into passive (reverse-connect) mode: instead of dialing URL it waits
+	// for the agent to connect in. A newer accepted connection takes over the active one; after the peer
+	// drops, GracePeriod (default 60s) bounds the reconnect wait before the mount is marked expired, but a
+	// later agent connection still recovers the session.
+	Acceptor ConnAcceptor
+	Logf     func(format string, args ...any)
 }
 
 // Client manages a persistent WebSocket tunnel with bounded reconnect and fast-fail expiry.
@@ -58,11 +65,19 @@ type Client struct {
 	reconnCond  *sync.Cond
 	reconnInPrg bool
 	closed      bool
+
+	// passive (Acceptor) mode state
+	passiveCancel context.CancelFunc
+	graceTimer    *time.Timer
+	graceGen      uint64
 }
 
 func NewClient(cfg ClientConfig) *Client {
 	if len(cfg.RetryBackoffs) == 0 {
-		cfg.RetryBackoffs = []time.Duration{0, 1 * time.Second, 3 * time.Second}
+		cfg.RetryBackoffs = []time.Duration{0, 1 * time.Second, 3 * time.Second, 6 * time.Second, 15 * time.Second, 30 * time.Second}
+		if cfg.GracePeriod <= 0 {
+			cfg.GracePeriod = 60 * time.Second
+		}
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 10 * time.Second
@@ -91,6 +106,9 @@ func (c *Client) SetSimulatedRTT(rtt time.Duration) {
 }
 
 func (c *Client) Connect(ctx context.Context) error {
+	if c.cfg.Acceptor != nil {
+		return c.connectPassive(ctx)
+	}
 	peer, err := c.dialOnce(ctx)
 	if err != nil {
 		return err
@@ -144,11 +162,12 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 
 func (c *Client) onPeerClosed(closedPeer *Peer, closeErr error) {
 	c.mu.Lock()
-	if c.closed || c.peer != closedPeer {
+	if c.closed || c.peer != closedPeer || c.reconnInPrg {
 		c.mu.Unlock()
 		return
 	}
-	if c.reconnInPrg {
+	if c.cfg.Acceptor != nil {
+		c.onPassivePeerClosedLocked(closeErr)
 		c.mu.Unlock()
 		return
 	}
@@ -160,7 +179,11 @@ func (c *Client) onPeerClosed(closedPeer *Peer, closeErr error) {
 }
 
 func (c *Client) reconnectLoop(lastErr error) {
+	started := time.Now()
 	for _, wait := range c.cfg.RetryBackoffs {
+		if c.cfg.GracePeriod > 0 && time.Since(started) >= c.cfg.GracePeriod {
+			break
+		}
 		c.mu.RLock()
 		isClosed := c.closed
 		c.mu.RUnlock()
@@ -287,6 +310,12 @@ func (c *Client) Close() error {
 	peer := c.peer
 	c.peer = nil
 	c.state = StateDisconnected
+	if c.passiveCancel != nil {
+		c.passiveCancel()
+	}
+	if c.graceTimer != nil {
+		c.graceTimer.Stop()
+	}
 	c.reconnCond.Broadcast()
 	c.mu.Unlock()
 	if peer != nil {
@@ -305,6 +334,7 @@ func isReadOnlyMethod(method string) bool {
 		protocol.MethodFSReadAll,
 		protocol.MethodFSReadLink,
 		protocol.MethodExecStatus,
+		protocol.MethodExecLogs,
 		protocol.MethodExecList:
 		return true
 	default:

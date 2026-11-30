@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/devlink123/fuse-box/internal/pathmap"
+	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/devlink123/fuse-box/internal/transport"
 )
@@ -35,6 +36,7 @@ func TestAgentAtomicWriteOptimisticCheckExecIdempotencyAndPortForward(t *testing
 		ListenAddr:          "127.0.0.1:0",
 		AuthToken:           "tok-abc",
 		Mapper:              mapper,
+		Policy:              policy.NewEngine(policy.DefaultConfig(), nil),
 		LargeFileGuardBytes: 4096,
 		EnableWatcher:       true,
 	})

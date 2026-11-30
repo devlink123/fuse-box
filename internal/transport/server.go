@@ -9,19 +9,30 @@ import (
 	"sync"
 	"time"
 
+	"github.com/devlink123/fuse-box/internal/policy"
 	"github.com/devlink123/fuse-box/internal/protocol"
 	"github.com/gorilla/websocket"
 )
 
+const (
+	defaultMaxMessageBytes = 16 * 1024 * 1024
+	defaultMaxConnections  = 64
+)
+
 type ServerConfig struct {
-	ListenAddr   string
-	AuthToken    string
-	TLSConfig    *tls.Config
-	TLSCertFile  string
-	TLSKeyFile   string
-	SimulatedRTT time.Duration
-	MaxInFlight  int
-	OnPeer       func(peer *Peer, req *http.Request)
+	ListenAddr      string
+	AuthToken       string
+	TLSConfig       *tls.Config
+	TLSCertFile     string
+	TLSKeyFile      string
+	SimulatedRTT    time.Duration
+	MaxInFlight     int
+	MaxMessageBytes int64
+	MaxConnections  int
+	OnPeer          func(peer *Peer, req *http.Request)
+	// AllowSource is checked after token auth. nil uses the LAN/private default
+	// (RFC1918, loopback, link-local, ULA, 100.64.0.0/10) and denies public IPs.
+	AllowSource func(r *http.Request) bool
 }
 
 // Server accepts authenticated multiplexed WebSocket tunnel connections on the user's PC.
@@ -31,11 +42,18 @@ type Server struct {
 	httpSrv  *http.Server
 	ln       net.Listener
 
-	mu    sync.Mutex
-	peers map[*Peer]struct{}
+	mu     sync.Mutex
+	closed bool
+	peers  map[*Peer]struct{}
 }
 
 func NewServer(cfg ServerConfig) *Server {
+	if cfg.MaxMessageBytes <= 0 {
+		cfg.MaxMessageBytes = defaultMaxMessageBytes
+	}
+	if cfg.MaxConnections <= 0 {
+		cfg.MaxConnections = defaultMaxConnections
+	}
 	s := &Server{
 		cfg:   cfg,
 		peers: make(map[*Peer]struct{}),
@@ -103,6 +121,7 @@ func (s *Server) Addr() string {
 
 func (s *Server) Close() error {
 	s.mu.Lock()
+	s.closed = true
 	peers := make([]*Peer, 0, len(s.peers))
 	for p := range s.peers {
 		peers = append(peers, p)
@@ -122,6 +141,10 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	if s.cfg.AuthToken == "" {
 		return true
 	}
+	return checkBearerAuth(r, s.cfg.AuthToken)
+}
+
+func checkBearerAuth(r *http.Request, expected string) bool {
 	token := strings.TrimSpace(r.Header.Get("X-Fusebox-Token"))
 	if token == "" {
 		auth := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -129,7 +152,14 @@ func (s *Server) checkAuth(r *http.Request) bool {
 			token = strings.TrimSpace(auth[7:])
 		}
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.AuthToken)) == 1
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+}
+
+func (s *Server) sourceAllowed(r *http.Request) bool {
+	if s.cfg.AllowSource != nil {
+		return s.cfg.AllowSource(r)
+	}
+	return policy.IsPrivateLAN(policy.IPFromRemoteAddr(r.RemoteAddr))
 }
 
 func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
@@ -137,9 +167,24 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if !s.sourceAllowed(r) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	s.mu.Lock()
+	closed := s.closed
+	tooMany := len(s.peers) >= s.cfg.MaxConnections
+	s.mu.Unlock()
+	if closed || tooMany {
+		http.Error(w, "tunnel server unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
+	}
+	if s.cfg.MaxMessageBytes > 0 {
+		conn.SetReadLimit(s.cfg.MaxMessageBytes)
 	}
 
 	var peer *Peer
@@ -155,6 +200,11 @@ func (s *Server) handleTunnel(w http.ResponseWriter, r *http.Request) {
 	})
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = peer.Close()
+		return
+	}
 	s.peers[peer] = struct{}{}
 	s.mu.Unlock()
 

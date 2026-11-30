@@ -15,10 +15,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fusebox_protocol::{
-    method, FileAttr, HandleRequest, MkdirRequest, OpenReadRequest, OpenReadResponse, OpenRequest,
-    OpenResponse, PathRequest, ReadAtRequest, ReadAtResponse, ReadLinkResponse, RenameRequest,
-    RpcError, SetMtimeRequest, TruncateRequest, WriteAllRequest, WriteAllResponse, WriteAtRequest,
-    WriteAtResponse, DEFAULT_LARGE_FILE_GUARD_BYTES, DEFAULT_SMALL_FILE_MAX_BYTES,
+    method, CreateRequest, CreateResponse, FileAttr, HandleRequest, MkdirRequest, OpenReadRequest,
+    OpenReadResponse, OpenRequest, OpenResponse, PathRequest, ReadAtRequest, ReadAtResponse,
+    ReadLinkResponse, RenameRequest, RpcError, SetModeRequest, SetMtimeRequest, SymlinkRequest,
+    TruncateRequest, WriteAllRequest, WriteAllResponse, WriteAtRequest, WriteAtResponse,
+    DEFAULT_LARGE_FILE_GUARD_BYTES, DEFAULT_MAX_CHUNK_BYTES, DEFAULT_SMALL_FILE_MAX_BYTES,
 };
 use fuser::consts::{FOPEN_DIRECT_IO, FUSE_ATOMIC_O_TRUNC};
 use fuser::{
@@ -101,6 +102,7 @@ struct SeqState {
 }
 
 struct WriteBuf {
+    ino: u64,
     vpath: String,
     mode: u32,
     expected_mtime_ns: i64,
@@ -222,34 +224,120 @@ impl Shared {
     }
 
     async fn commit(&self, wb: &Mutex<WriteBuf>) -> Result<(), i32> {
-        let (vp, payload, mode, expected) = {
+        let (ino, fallback_vp, payload, mode, expected) = {
             let w = wb.lock().unwrap();
             if !w.dirty {
                 return Ok(());
             }
-            (w.vpath.clone(), w.buf.clone(), w.mode, w.expected_mtime_ns)
-        };
-        let resp: WriteAllResponse = self
-            .call(
-                &idem("writeall"),
-                method::FS_WRITE_ALL,
-                &WriteAllRequest {
-                    path: vp.clone(),
-                    data: payload.clone(),
-                    mode,
-                    expected_mtime_ns: expected,
-                },
+            (
+                w.ino,
+                w.vpath.clone(),
+                w.buf.clone(),
+                w.mode,
+                w.expected_mtime_ns,
             )
-            .await?;
+        };
+        let vp = self.path_of(ino).unwrap_or(fallback_vp);
+        let max_chunk = {
+            let c = self.ctrl.capabilities().max_chunk_bytes;
+            if c > 0 {
+                c as usize
+            } else {
+                DEFAULT_MAX_CHUNK_BYTES as usize
+            }
+        };
+
+        let committed_attr: FileAttr = if payload.len() <= max_chunk {
+            let resp: WriteAllResponse = self
+                .call(
+                    &idem("writeall"),
+                    method::FS_WRITE_ALL,
+                    &WriteAllRequest {
+                        path: vp.clone(),
+                        data: payload.clone(),
+                        mode,
+                        expected_mtime_ns: expected,
+                    },
+                )
+                .await?;
+            resp.attr
+        } else {
+            // Large buffered write: stream chunks via fs.open + fs.write_at + fs.flush + fs.close.
+            let open_resp: OpenResponse = self
+                .call(
+                    &idem("openw"),
+                    method::FS_OPEN,
+                    &OpenRequest {
+                        path: vp.clone(),
+                        flags: "wronly|trunc|create".into(),
+                        mode,
+                    },
+                )
+                .await?;
+            let hid = open_resp.handle_id;
+            let mut offset = 0usize;
+            while offset < payload.len() {
+                let end = (offset + max_chunk).min(payload.len());
+                let wres: Result<WriteAtResponse, i32> = self
+                    .call(
+                        "",
+                        method::FS_WRITE_AT,
+                        &WriteAtRequest {
+                            handle_id: hid.clone(),
+                            offset: offset as i64,
+                            data: payload[offset..end].to_vec(),
+                        },
+                    )
+                    .await;
+                if let Err(e) = wres {
+                    let _ = self
+                        .call::<_, serde_json::Value>(
+                            "",
+                            method::FS_CLOSE,
+                            &HandleRequest {
+                                handle_id: hid.clone(),
+                            },
+                        )
+                        .await;
+                    return Err(e);
+                }
+                offset = end;
+            }
+            let flush_res: Result<serde_json::Value, i32> = self
+                .call(
+                    "",
+                    method::FS_FLUSH,
+                    &HandleRequest {
+                        handle_id: hid.clone(),
+                    },
+                )
+                .await;
+            let close_res: Result<serde_json::Value, i32> = self
+                .call(
+                    "",
+                    method::FS_CLOSE,
+                    &HandleRequest {
+                        handle_id: hid.clone(),
+                    },
+                )
+                .await;
+            flush_res?;
+            close_res?;
+            self.ctrl.cache().invalidate_path(&vp);
+            self.ctrl.stat(&vp).await.map_err(errno)?
+        };
         {
             let mut w = wb.lock().unwrap();
+            w.vpath = vp.clone();
             w.dirty = false;
-            w.expected_mtime_ns = resp.attr.mtime_ns;
+            w.expected_mtime_ns = committed_attr.mtime_ns;
         }
         let cache = self.ctrl.cache();
         cache.invalidate_path(&vp);
-        cache.put_attr(&vp, resp.attr.clone());
-        cache.put_content(&vp, &payload, resp.attr.mtime_ns);
+        cache.put_attr(&vp, committed_attr.clone());
+        if payload.len() <= max_chunk {
+            cache.put_content(&vp, &payload, committed_attr.mtime_ns);
+        }
         Ok(())
     }
 }
@@ -381,7 +469,7 @@ impl fuser::Filesystem for FuseboxFs {
         &mut self,
         _req: &Request<'_>,
         ino: u64,
-        _mode: Option<u32>,
+        mode: Option<u32>,
         _uid: Option<u32>,
         _gid: Option<u32>,
         size: Option<u64>,
@@ -404,6 +492,25 @@ impl fuser::Filesystem for FuseboxFs {
         self.spawn(|s| async move {
             let cache = s.ctrl.cache();
             let mut attr: Option<FileAttr> = None;
+            if let Some(m) = mode {
+                let perm = m & 0o7777;
+                if let Some(OpenFile::WriteBuf(wb)) = wbuf.as_deref() {
+                    let mut w = wb.lock().unwrap();
+                    w.mode = perm;
+                }
+                let req = SetModeRequest {
+                    path: vp.clone(),
+                    mode: perm,
+                };
+                match s.call::<_, FileAttr>("", method::FS_SET_MODE, &req).await {
+                    Ok(a) => {
+                        cache.invalidate_path(&vp);
+                        cache.put_attr(&vp, a.clone());
+                        attr = Some(a);
+                    }
+                    Err(e) => return reply.error(e),
+                }
+            }
             if let Some(sz) = size {
                 match wbuf.as_deref() {
                     Some(OpenFile::WriteBuf(wb)) => {
@@ -600,6 +707,77 @@ impl fuser::Filesystem for FuseboxFs {
         });
     }
 
+    fn symlink(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        link_name: &OsStr,
+        target: &Path,
+        reply: ReplyEntry,
+    ) {
+        let cp = match self.s.child_path(parent, link_name) {
+            Ok(p) => p,
+            Err(e) => return reply.error(e),
+        };
+        let Some(target_str) = target.to_str().map(|s| s.to_string()) else {
+            return reply.error(libc::EINVAL);
+        };
+        self.spawn(|s| async move {
+            let req = SymlinkRequest {
+                path: cp.clone(),
+                target: target_str,
+            };
+            match s
+                .call::<_, FileAttr>(&idem("symlink"), method::FS_SYMLINK, &req)
+                .await
+            {
+                Ok(a) => {
+                    let cache = s.ctrl.cache();
+                    cache.invalidate_path(&cp);
+                    cache.put_attr(&cp, a.clone());
+                    reply.entry(&TTL, &s.fuse_attr(&cp, &a), 0);
+                }
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
+    fn link(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEntry,
+    ) {
+        let Some(old) = self.s.path_of(ino) else {
+            return reply.error(libc::ENOENT);
+        };
+        let new = match self.s.child_path(newparent, newname) {
+            Ok(p) => p,
+            Err(e) => return reply.error(e),
+        };
+        self.spawn(|s| async move {
+            let req = fusebox_protocol::LinkRequest {
+                old_path: old.clone(),
+                new_path: new.clone(),
+            };
+            match s
+                .call::<_, FileAttr>(&idem("link"), method::FS_LINK, &req)
+                .await
+            {
+                Ok(a) => {
+                    let cache = s.ctrl.cache();
+                    cache.invalidate_path(&old);
+                    cache.invalidate_path(&new);
+                    cache.put_attr(&new, a.clone());
+                    reply.entry(&TTL, &s.fuse_attr(&new, &a), 0);
+                }
+                Err(e) => reply.error(e),
+            }
+        });
+    }
+
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
         if self.s.ctrl.is_expired() {
             return reply.error(libc::ENOTCONN);
@@ -654,28 +832,42 @@ impl fuser::Filesystem for FuseboxFs {
             });
         }
         if flags & libc::O_TRUNC != 0 {
-            // Truncating overwrite: buffer and commit atomically via fs.write_all on flush.
-            let wb = WriteBuf {
-                vpath: vp.clone(),
-                mode: 0o644,
-                expected_mtime_ns: self.s.ctrl.cache().last_read_mtime(&vp),
-                buf: Vec::new(),
-                dirty: true,
-            };
-            let fh = self.s.add_handle(OpenFile::WriteBuf(Mutex::new(wb)));
-            return reply.opened(fh, FOPEN_DIRECT_IO);
+            // Truncating overwrite: seed mtime/mode when uncached, buffer, and commit atomically on flush.
+            return self.spawn(|s| async move {
+                let mut expected_mtime = s.ctrl.cache().last_read_mtime(&vp);
+                let mut mode = 0o644u32;
+                if let Ok(st) = s.ctrl.stat(&vp).await {
+                    if expected_mtime == 0 {
+                        expected_mtime = st.mtime_ns;
+                    }
+                    if st.mode & 0o777 != 0 {
+                        mode = st.mode & 0o777;
+                    }
+                }
+                let wb = WriteBuf {
+                    ino,
+                    vpath: vp,
+                    mode,
+                    expected_mtime_ns: expected_mtime,
+                    buf: Vec::new(),
+                    dirty: true,
+                };
+                let fh = s.add_handle(OpenFile::WriteBuf(Mutex::new(wb)));
+                reply.opened(fh, FOPEN_DIRECT_IO);
+            });
         }
         self.spawn(|s| async move {
-            // O_APPEND is not forwarded: the kernel already places append writes at EOF, and
-            // the host's positional `fs.write_at` (Go `os.File.WriteAt`) rejects O_APPEND handles.
-            let access = if acc == libc::O_WRONLY {
-                "wronly"
+            let mut open_flags = if acc == libc::O_WRONLY {
+                "wronly".to_string()
             } else {
-                "rdwr"
+                "rdwr".to_string()
             };
+            if flags & libc::O_APPEND != 0 {
+                open_flags.push_str("|append");
+            }
             let req = OpenRequest {
                 path: vp.clone(),
-                flags: access.into(),
+                flags: open_flags,
                 mode: 0o644,
             };
             match s.call::<_, OpenResponse>("", method::FS_OPEN, &req).await {
@@ -709,26 +901,34 @@ impl fuser::Filesystem for FuseboxFs {
             Err(e) => return reply.error(e),
         };
         self.spawn(|s| async move {
-            if flags & libc::O_EXCL != 0 && s.ctrl.stat(&cp).await.is_ok() {
-                return reply.error(libc::EEXIST);
-            }
             let mode = mode & 0o7777;
-            // Commit an empty file so the entry exists immediately; writes are buffered for flush.
-            let req = WriteAllRequest {
+            // Use atomic host fs.create so O_EXCL has no check-then-create TOCTOU race.
+            let req = CreateRequest {
                 path: cp.clone(),
-                data: Vec::new(),
                 mode,
-                expected_mtime_ns: 0,
+                excl: flags & libc::O_EXCL != 0,
             };
-            let resp: WriteAllResponse =
-                match s.call(&idem("create"), method::FS_WRITE_ALL, &req).await {
-                    Ok(r) => r,
-                    Err(e) => return reply.error(e),
-                };
+            let resp: CreateResponse = match s.call(&idem("create"), method::FS_CREATE, &req).await
+            {
+                Ok(r) => r,
+                Err(e) => return reply.error(e),
+            };
+            if !resp.handle_id.is_empty() {
+                let _ = s
+                    .call::<_, serde_json::Value>(
+                        "",
+                        method::FS_CLOSE,
+                        &HandleRequest {
+                            handle_id: resp.handle_id,
+                        },
+                    )
+                    .await;
+            }
             s.ctrl.cache().invalidate_path(&cp);
             s.ctrl.cache().put_attr(&cp, resp.attr.clone());
             let attr = s.fuse_attr(&cp, &resp.attr);
             let fh = s.add_handle(OpenFile::WriteBuf(Mutex::new(WriteBuf {
+                ino: attr.ino,
                 vpath: cp,
                 mode,
                 expected_mtime_ns: resp.attr.mtime_ns,
@@ -771,7 +971,7 @@ impl fuser::Filesystem for FuseboxFs {
                 let len = size as i64;
                 let over = {
                     let mut st = seq.lock().unwrap();
-                    if st.refused_at == Some(offset) {
+                    if st.refused_at.is_some_and(|at| offset != 0 && offset >= at) {
                         true
                     } else {
                         if offset == 0 {

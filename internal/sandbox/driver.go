@@ -41,7 +41,7 @@ type SessionSpec struct {
 	OCIImage   string // default "debian:bookworm-slim" or "ubuntu:24.04"
 	OCISocket  string // optional explicit KIRI_SOCKET or DOCKER_HOST unix socket
 	OCINetwork string // default "none" (isolated loopback-only container netns)
-	OCIUserns  string // default "keep-id" on podman, "private" on docker/kiri
+	OCIUserns  string // default "keep-id" on podman, "host" on kiri, omitted on docker unless explicitly set
 	// OCIUser is passed as `kiri/docker run --user`. Empty uses the current host uid:gid.
 	// Agent CLIs such as Claude Code refuse --dangerously-skip-permissions as root.
 	OCIUser string
@@ -50,6 +50,12 @@ type SessionSpec struct {
 	// paths (binaries, config dirs, toolchains) bind-mounted into the guest.
 	// Secrets must be injected by the caller; this field only carries paths.
 	ExtraBinds []BindMount
+	// ExtraPathDirs lists additional read-only guest bin directories (e.g. /opt/fusebox/agents/node/bin)
+	// appended to guest PATH right after /opt/fusebox/shims and /home/sandbox/.local/bin.
+	ExtraPathDirs []string
+	// OCINetBridges lists "127.0.0.1:PORT=/opt/fusebox/run/<sock>" specs bridged inside `--oci-network none`
+	// containers by `/opt/fusebox/shims/proxy-bash --net-bridge`.
+	OCINetBridges []string
 
 	// Firecracker specific options.
 	FirecrackerBin           string

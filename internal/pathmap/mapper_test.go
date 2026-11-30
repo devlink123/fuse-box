@@ -158,3 +158,34 @@ func TestSynthesizeModeHonorsLinuxExecBitsWithWindowsSemantics(t *testing.T) {
 		t.Fatalf("0755 pip must report +x under WindowsSemantics on Linux, mode=%o", mode)
 	}
 }
+
+func TestSynthesizeModePOSIXPreservesNonExecPythonFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX native permission preservation test")
+	}
+	dir := t.TempDir()
+	pyPath := filepath.Join(dir, "calc.py")
+	if err := os.WriteFile(pyPath, []byte("def add(a, b): return a + b\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewMapper(Config{
+		WorkspacePrefix:  "/workspace",
+		HostRoot:         dir,
+		WindowsSemantics: false,
+		CaseSensitive:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(pyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode, ro := m.SynthesizeMode("calc.py", info)
+	if ro {
+		t.Fatalf("expected writable calc.py")
+	}
+	if mode&0777 != 0644 {
+		t.Fatalf("POSIX calc.py (0644) must preserve 0644 without synthesizing +x, got %o", mode&0777)
+	}
+}

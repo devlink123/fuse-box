@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -171,6 +172,22 @@ func firecrackerJailRoot(spec SessionSpec) string {
 	return jailRoot
 }
 
+func sanitizeBootArgToken(raw, fallback string) string {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '/' {
+			b.WriteByte(c)
+		}
+	}
+	out := b.String()
+	if out == "" {
+		return fallback
+	}
+	return out
+}
+
 // BuildFirecrackerConfig generates a hardened per-session microVM specification
 // (read-only rootfs + ephemeral writable scratch drive, zero guest network interfaces,
 // no host credentials in boot args) and Jailer argv.
@@ -187,25 +204,17 @@ func BuildFirecrackerConfig(spec SessionSpec) (FirecrackerVMConfig, []string) {
 	if cid < 3 {
 		cid = 3
 	}
-	ws := spec.GuestWorkspace
-	if ws == "" {
-		ws = "/workspace"
-	}
-	hn := spec.HostMetrics.Hostname
-	if hn == "" {
-		hn = "fusebox-vm"
-	}
+	ws := sanitizeBootArgToken(spec.GuestWorkspace, "/workspace")
+	hn := sanitizeBootArgToken(spec.HostMetrics.Hostname, "fusebox-vm")
+	sid := sanitizeBootArgToken(spec.SessionID, "sess-unknown")
 
 	// Security Invariant #1: never embed FUSEBOX_TOKEN or HostTunnelToken in boot_args.
 	bootArgs := fmt.Sprintf(
 		"ro console=ttyS0 reboot=k panic=1 pci=off init=/sbin/fusebox-guest-init fusebox.session=%s fusebox.workspace=%s fusebox.hostname=%s fusebox.scratch=/dev/vdb",
-		spec.SessionID, ws, hn,
+		sid, ws, hn,
 	)
 	if spec.VirtiofsdBin != "" || spec.WorkspaceHostMount != "" {
-		tag := strings.TrimSpace(spec.VirtioFSTag)
-		if tag == "" {
-			tag = DefaultVirtioFSTag
-		}
+		tag := sanitizeBootArgToken(spec.VirtioFSTag, DefaultVirtioFSTag)
 		bootArgs += fmt.Sprintf(" fusebox.virtiofs_tag=%s", tag)
 	}
 
@@ -551,11 +560,22 @@ func (d *FirecrackerDriver) Start(ctx context.Context, spec SessionSpec) (Instan
 		inst.virtiofsdCmd = vfsCmd
 		inst.virtiofsdSock = launch.Virtiofsd.SocketPath
 		vfsDeadline := time.Now().Add(5 * time.Second)
+		vfsReady := false
 		for time.Now().Before(vfsDeadline) {
 			if _, sErr := os.Stat(launch.Virtiofsd.SocketPath); sErr == nil {
+				vfsReady = true
 				break
 			}
-			time.Sleep(20 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				cleanupOnErr()
+				return nil, ctx.Err()
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+		if !vfsReady {
+			cleanupOnErr()
+			return nil, fmt.Errorf("virtiofsd socket %s did not become ready within 5s", launch.Virtiofsd.SocketPath)
 		}
 	}
 
@@ -567,11 +587,22 @@ func (d *FirecrackerDriver) Start(ctx context.Context, spec SessionSpec) (Instan
 	inst.cmd = cmd
 
 	deadline := time.Now().Add(10 * time.Second)
+	apiReady := false
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(launch.APISock); err == nil {
+			apiReady = true
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			cleanupOnErr()
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if !apiReady {
+		cleanupOnErr()
+		return nil, fmt.Errorf("firecracker API socket %s did not become ready within 10s", launch.APISock)
 	}
 
 	return inst, nil
@@ -812,6 +843,37 @@ func handleFirecrackerGuestExec(rw io.ReadWriteCloser) {
 	_ = json.NewEncoder(rw).Encode(resp)
 }
 
+const fcMaxGuestOutputBytes = 4 * 1024 * 1024
+
+type limitedGuestBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *limitedGuestBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf.Len() < b.limit {
+		remain := b.limit - b.buf.Len()
+		if len(p) <= remain {
+			b.buf.Write(p)
+		} else {
+			b.buf.Write(p[:remain])
+			b.buf.WriteString("\n[fusebox: guest output truncated]\n")
+			b.truncated = true
+		}
+	}
+	return len(p), nil
+}
+
+func (b *limitedGuestBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 func runFirecrackerGuestCommand(req firecrackerExecRequest) firecrackerExecResponse {
 	return runFirecrackerGuestCommandWithStdin(req, nil)
 }
@@ -820,7 +882,9 @@ func runFirecrackerGuestCommandWithStdin(req firecrackerExecRequest, stdin io.Re
 	if len(req.Command) == 0 {
 		return firecrackerExecResponse{ExitCode: 125, Stderr: "empty command"}
 	}
-	cmd := exec.Command(req.Command[0], req.Command[1:]...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, req.Command[0], req.Command[1:]...)
 	if req.Cwd != "" {
 		cmd.Dir = req.Cwd
 	}
@@ -834,9 +898,10 @@ func runFirecrackerGuestCommandWithStdin(req firecrackerExecRequest, stdin io.Re
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedGuestBuffer{limit: fcMaxGuestOutputBytes}
+	stderr := &limitedGuestBuffer{limit: fcMaxGuestOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	resp := firecrackerExecResponse{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err == nil {

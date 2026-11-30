@@ -6,14 +6,17 @@ import (
 )
 
 // DefaultShimNames lists commands placed at the front of sandbox PATH so tools, git, formatters,
-// and system-info queries cannot bypass proxy-bash even when spawned without a shell.
+// and system-info queries are routed through the exec-venue policy even when spawned without a shell.
 var DefaultShimNames = []string{
 	"bash", "sh",
-	"git", "rg", "dotnet", "npm", "pnpm", "yarn",
+	"git", "rg", "find", "dotnet", "npm", "pnpm", "yarn", "bun",
+	"node", "npx", "python", "python3", "pip", "pip3", "pytest",
+	"cargo", "rustc", "go",
 	"prettier", "eslint", "clang-format",
-	"openocd", "xsdb", "dfu-util", "pyocd",
+	"openocd", "xsdb", "vivado", "dfu-util", "pyocd", "esptool", "esptool.py",
+	"pwsh", "powershell",
 	"uname", "ps", "kill", "df", "free", "nproc", "hostname", "whoami", "id", "date",
-	"top", "htop",
+	"top", "htop", "fusebox-logs",
 }
 
 // PopulateShimDir creates symlinks to proxyBashBinary for all DefaultShimNames inside shimDir.

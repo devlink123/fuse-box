@@ -19,6 +19,7 @@ import (
 
 var (
 	reBearerToken = regexp.MustCompile(`(?i)(authorization\s*[:=]\s*bearer\s+)[A-Za-z0-9._\-+/=]{8,}`)
+	reBearerBare  = regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._\-+/=]{8,}`)
 	reKnownTokens = regexp.MustCompile(`(gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-ant-[A-Za-z0-9_\-]{12,}|sk-[A-Za-z0-9_\-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9\-]{10,})`)
 	reURLUserInfo = regexp.MustCompile(`(https?://[^/\s:@]+:)([^@\s/]+)(@)`)
 	reQuerySecret = regexp.MustCompile(`(?i)([?&](?:access_token|auth_token|id_token|refresh_token|token|api_key|apikey|secret|password|passwd|client_secret|sig|signature)=)([^&\s"'#]+)`)
@@ -35,6 +36,7 @@ func ScrubSecrets(s string) string {
 		return s
 	}
 	s = reBearerToken.ReplaceAllString(s, "${1}[REDACTED]")
+	s = reBearerBare.ReplaceAllString(s, "${1}[REDACTED]")
 	s = reKnownTokens.ReplaceAllString(s, "[REDACTED]")
 	s = reURLUserInfo.ReplaceAllString(s, "${1}[REDACTED]${3}")
 	s = reQuerySecret.ReplaceAllString(s, "${1}[REDACTED]")
@@ -172,29 +174,34 @@ func (l *Logger) Record(ev agent.AuditEvent) {
 	if ts.IsZero() {
 		ts = time.Now()
 	}
+	sessionClean := ScrubSecrets(ev.SessionID)
+	deviceClean := ScrubSecrets(ev.DeviceID)
 	pathClean := ScrubSecrets(ev.Path)
 	cmdClean := ScrubSecrets(ev.Command)
+	resultClean := ScrubSecrets(ev.Result)
 	errClean := ScrubSecrets(ev.Error)
 	detailClean := ScrubSecrets(ev.Detail)
 
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
-	_, _ = l.insertSt.Exec(
+	if _, err := l.insertSt.Exec(
 		ts.UnixMilli(),
 		ts.UTC().Format(time.RFC3339Nano),
-		ev.SessionID,
-		ev.DeviceID,
+		sessionClean,
+		deviceClean,
 		ev.Category,
 		ev.Operation,
 		pathClean,
 		cmdClean,
-		ev.Result,
+		resultClean,
 		ev.DurationMs,
 		errClean,
 		ev.Bytes,
 		ev.Errno,
 		detailClean,
-	)
+	); err != nil {
+		fmt.Fprintf(os.Stderr, "fusebox-audit: sqlite insert failed: %v\n", err)
+	}
 }
 
 func (l *Logger) QueryRecent(sessionID string, limit int) ([]Row, error) {

@@ -7,7 +7,11 @@ This document captures the exact state of the repository, merged pull requests, 
 ## 1. Current Repository Baseline
 
 - **Repository**: `github.com/devlink123/fuse-box` (Go `1.22`, `CGO_ENABLED=0`)
-- **Active Track**: **Track A (Go)** and **Track B (Rust `fuser` + `tokio` guest daemon, `rust/`)** are both implemented, live-interop-tested, and verified on Linux (`/dev/fuse`, namespaces/seccomp, `-race`), native Windows, and Rust (`cargo fmt` + `cargo test --workspace`). Milestones 1-6 below are complete in the working tree (Wave 1 + Wave 2 integration) and pending commit/PR from `main` (`facd781`).
+- **Active Track**: **Track A (Go)** and **Track B (Rust `fuser` + `tokio` guest daemon, `rust/`)** are both implemented and verified (`cargo fmt` + `fusebox-protocol` unit tests verified on Windows; full Linux FUSE/Namespace/E2E tests cross-compiled from Windows and verified in WSL2 `Mint` with `/dev/fuse` + root namespaces).
+- **2026-11-29 Hardening & Exec-Venue Implementation** (addressing `docs/fuse-box-review-2026-11-28.md` P0–P2, `docs/exec-venue-policy.md`, and documented driver/`cc-desk-tunnel` comparison in `docs/comparison.md`):
+  - **Exec Venue Policy (`internal/bashproxy/venue.go`, `rust/crates/proxy-bash/src/venue.rs`, `internal/agent/exec_handlers.go`)**: unified `DefaultShimNames`, setup/task phase routing (`--phase`, `FUSEBOX_PHASE`, `ctrl.sock` `set_venue_config`), AI agent / container-only vs host-local vs mixed `/tmp` file-utility classification (fail-fast `exit 126` with `/workspace/.fusebox-tmp` hint when push-down tools reference container `/tmp`), direct `argv` execution (`shell: "none"`) with shell fallback for leading `VAR=val` / pipelines, per-session isolated host `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`TMP`, `PIP_REQUIRE_VIRTUALENV=1` + `pip --user`/`npm -g` package guard, and `--bind` support in `NamespaceDriver` (`internal/sandbox/namespace_linux.go`).
+  - **Fail-Closed Policy & Auth Defaults (`cmd/fusebox-agent`, `internal/policy`, `internal/transport`, `internal/audit`)**: `--token`/`FUSEBOX_TOKEN` required by default (`--allow-insecure-no-token` opt-out), LAN/private/overlay tunnel sources allowed by default with public-internet sources denied (`allowed_sources` / `--allow-source` to go beyond LAN), `AllowAllLocalPorts: false` with empty `allowed_ports` meaning any localhost port for an already-allowed LAN peer, `StrictTemplates: false` with `--strict-policy` / `block_inline_eval` opt-in, `proxy-bash` fail-closed without `FUSEBOX_CONTROL_SOCK`, strict `FilterEnv`, bounded WebSocket connections/message sizes (`64` conns / `16 MiB`) and reconnect schedule (`GracePeriod: 60s`), SQLite/policy `ScrubSecrets` parity, and non-blocking 500ms pipe drain so daemonized grandchildren cannot hang `exec.exit`.
+  - **FUSE & Sandbox Completeness (`internal/fusefs`, `internal/agent`, `internal/sandbox`, `internal/pathmap`, `rust/crates/fusebox-fused`)**: added `fs.link` (`NodeLinker` + Rust `Filesystem::link` + `handleFSLink`), `--driver auto` default (`docker -> kiri -> podman -> namespace`; Firecracker explicit) with vanilla Docker `--userns` compatibility, default read-only host-installed agent CLI reuse (`--mount-host-agents=true`, `--agent-bind`, narrow `/opt/fusebox/agents/<name>:ro` binds + `/home/sandbox/.local/bin` symlinks + `ST_NOEXEC`/userns permission validation + `$HOME`/live `~/.claude` guards), POSIX native mode preservation in `Mapper.SynthesizeMode` (fixing `.py` `0644`->`0755` flips on edit), automatic stripping of `CLAUDE_CODE_USE_POWERSHELL_TOOL` in `SyncClaudeGlobalDir`, full Rust `fusebox-fused` parity (`symlink`, `link`, `set_mode`, rename-tracked `WriteBuf`, chunked large flush, atomic `FS_CREATE`, `O_TRUNC` seeding, `O_APPEND`), unmount-gated `StateDir` cleanup, bounded `namespaceInstance.Stop(ctx)`, and Firecracker `boot_args`/timeout hardening.
 - **Merged PR History on `main`**:
   1. **[PR #1](https://github.com/devlink123/fuse-box/pull/1)** (`b610510` — `cursor/fuse-box-sandbox-proxy-763c`):
      - `57d3d43`: Initial end-to-end Fuse-Box implementation (`protocol`, `transport`, `pathmap`, `cache`, `fusefs`, `pidmap`, `vproc`, `bashproxy`, `sandbox`, `agent`, `policy`, `audit`, 5 `cmd/*` binaries, `scripts/build-firecracker-rootfs.sh`, and `test/integration/e2e_linux_test.go`).
@@ -73,10 +77,18 @@ go run ./cmd/fusebox-bench --files 40
 gofmt -l ./cmd ./internal ./test
 ```
 
-Native Windows (PowerShell; no `python3`, `bash`, or `/dev/fuse` needed):
+Native Windows (PowerShell; note Windows hosts with `GO111MODULE=off` default must set `$env:GO111MODULE='on'`):
 
 ```powershell
-go test -v -count=1 ./internal/protocol/... ./internal/pathmap/... ./internal/policy/... ./internal/audit/... ./internal/transport/... ./internal/agent/... ./cmd/fusebox-agent/...
+$env:GO111MODULE='on'
+go test -count=1 ./internal/protocol/... ./internal/pathmap/... ./internal/policy/... ./internal/audit/... ./internal/transport/... ./internal/agent/... ./internal/bashproxy/... ./internal/cache/... ./internal/pidmap/... ./internal/vproc/... ./cmd/...
+```
+
+Cross-compile & run Linux FUSE/Namespace/E2E suite inside WSL2 (`wsl -u root`, without needing `go` installed inside WSL2):
+```powershell
+$env:GO111MODULE='on'; $env:CGO_ENABLED='0'; $env:GOOS='linux'; $env:GOARCH='amd64'
+# Build *.test + proxy-bash into a shared temp folder, then execute with -test.v inside `wsl -u root`
+# (see test/integration/e2e_linux_test.go; supports FUSEBOX_TEST_PROXY_BASH for prebuilt proxy-bash).
 ```
 
 Track B (Rust, `rust/`; needs `go`, `/dev/fuse`, `fusermount3` for the live interop test, which prints `SKIP` and passes otherwise):
@@ -107,10 +119,44 @@ When modifying `internal/sandbox`, `internal/policy`, `internal/audit`, `interna
 
 ## 4. Milestone Status & Recommended Next Steps
 
-All six milestones from the previous handoff are **done** (see Section 1): CI workflow, interactive `RequireApproval` channels, PTY/TUI `exec.*`, zero-NIC Firecracker `vsock` + `virtiofsd` bridges, Windows Job Object, and the Track B Rust guest daemon. Remaining follow-ups:
+All baseline milestones + 2026-11-29 review P0–P2 hardening, Exec Venue implementation, default host-installed agent reuse (`--mount-host-agents`), POSIX mode fix, and Rust `fusebox-fused` parity are **done** and verified across Windows (`TestLiveAgentServeExecLinkAndAudit`, etc.), Rust `fusebox-protocol` (25/25), WSL2 Linux FUSE/Namespace E2E (`TestEndToEndCloudCodeWorkflowInsideIsolatedSandbox`, `TestResolveHostAgentBindsNarrowVersionDirsAndNodeCompanion`, `TestSynthesizeModePOSIXPreservesNonExecPythonFile`, `TestLiveFUSEHardlinkRenameBufferedWriteOExclAndLargeChunk`), and zero-flag live Claude Code (`glm-5.4[1M]`) inside `fusebox-sandbox --driver namespace` (219 SQLite audit events verified with zero host-root or token leaks and preserved `0644` mode on `calc.py`). Remaining environment-gated follow-ups:
 
-1. **Commit and open the PR**: the milestone work is still uncommitted on top of `facd781`. Commit `.gitattributes`, `.github/`, `rust/`, `docs/`, and the Go changes together, then confirm the three CI jobs (`linux-go`, `windows-go`, `rust-guest`) are green on GitHub-hosted runners.
-2. **Live KVM validation**: the Firecracker `vsock`/`virtiofsd` bridges are unit-tested only. Run `fusebox-sandbox --driver firecracker` plus `fusebox-guest-agent --bridge-control --tunnel-listen ...` on a bare-metal or nested-virtualization host, and add a `fusebox-sandbox` CLI flag for the `virtiofsd` share (currently `SessionSpec` fields only).
-3. **Windows PTY and approval coverage on CI**: `TestExecPTYLinux*` are Linux-only by design (skipped on Windows). Consider an interactive `gdb`/`node inspect` smoke test over ConPTY, and a desktop-notification approver integration test on macOS/Windows runners.
-4. **Rust parity polish**: forward `append` opens as `fs.open` + `fs.write_at` (the Go agent now supports it), add `wss://` (`--features fusebox-fused/tls`) to the CI matrix, and publish the release binaries alongside the Go ones.
+1. **Live VPS Kiri validation — DONE (`feat/reverse-connect`)**: Verified on Ubuntu 26.04 LTS (`x86_64`) with `kiri-lite` v0.2.2, `user_allow_other`, default `--mount-host-agents=true` reusing host-installed Claude Code `2.1.332`, `--claude-dir`, and live Windows 11 `fusebox-agent.exe connect` <-> VPS `fusebox-sandbox --driver kiri --listen` (Claude `glm-5.4[1m]` read/fixed Windows `calc.py` over FUSE and verified `python calc.py` via push-down in ~9s; 35 SQLite audit events with zero host-root or token leaks). Operational pitfalls (`docker0` shadowing `kiri0` `172.17.0.0/16`, non-root `kiri host-access <user>` for Claude permissions, cloud firewall/Mihomo fake-IP `EOF`, `settings.json` `ANTHROPIC_BASE_URL` precedence, Windows CRLF `\r` rejection) are documented in [`docs/user-guide.md`](user-guide.md).
+2. **Live KVM Firecracker validation**: run `fusebox-sandbox --driver firecracker` plus `fusebox-guest-agent` on a host with `/dev/kvm` and kernel/rootfs images.
+3. **Cross-OS WSL2 NAT networking — RESOLVED via Reverse-Connect (`feat/reverse-connect`)**: `fusebox-agent.exe connect` dials WSL2 `fusebox-sandbox --listen` outbound over pinned `wss://` or LAN `ws://` without touching Windows Firewall.
+4. **Rust Linux guest build & interop test**: compile and run `cargo test --manifest-path rust/Cargo.toml --workspace` / `interop_go_agent` on a Linux host with `cargo` + `/dev/fuse`.
 5. **Line endings**: the Windows working tree is CRLF (`core.autocrlf=true`) while the index is LF, so raw `gofmt -l` lists CRLF files locally. CI on Linux is unaffected; `.gitattributes` pins LF only for shell scripts and workflows.
+
+---
+
+## 5. Planned Next-Session Enhancements & AI Agent Workaround Roadmap
+
+The following candidate enhancements address remaining cross-network, container-driver, and AI-agent ergonomics limitations (see also [`docs/comparison.md`](comparison.md)):
+
+### 5.1 Optional Reverse-Connect Transport (`fusebox-agent connect`, inspired by `cc-desk-tunnel`)
+- **Direct Reverse Mode — DONE (`feat/reverse-connect`)**: `fusebox-sandbox --listen <addr>` (default persistent self-signed ECDSA TLS in `~/.config/fusebox/listen-{cert,key}.pem`, `/v1/reverse`, passive `ConnAcceptor` in `transport.Client` with takeover, 60s grace period, and post-expiry recovery) + `fusebox-agent connect` (pinned `--server-fingerprint`, LAN/internal-DNS plaintext relaxation with warning, `--require-tls` / `--allow-insecure-ws`, infinite `0->1->3->6->15->30s` reconnect). Verified on Windows <-> WSL2 and Windows <-> Ubuntu 26.04 VPS Kiri.
+- **Multi-Device / Multi-Session Reverse Relay** (optional next step): single public TLS port on VPS accepting persistent outbound connections keyed by `device_id`/`workspace_id`, with offline reconnect grace hold on PC sleep/wake so active cloud agent sessions survive brief disconnects.
+
+### 5.2 Driver, Cross-OS & Runtime Limitations to Address
+1. **OCI (`kiri`/`docker`/`podman`) `--forward` & Built-in Allowlisted AI API Proxy under `--oci-network none` — DONE**:
+   - Reuses `/opt/fusebox/run` Unix sockets (`fwd-*.sock`, `ai-proxy.sock`) paired with in-container `/opt/fusebox/shims/proxy-bash --net-bridge` (`internal/bashproxy/netbridge.go`) and host-side `AIAPIProxy` (`internal/sandbox/ai_proxy.go`: SSRF private-IP block by default, SSE `FlushInterval: -1`, `CONNECT` disabled, host-side header injection + automatic scrubbing of real keys from synced `/home/sandbox/.claude/settings.json`).
+   - Live-verified on Ubuntu 26.04 VPS (`user01`, Kiri 0.2.2, `--oci-network none --ai-proxy --forward 5173:5173 --inject-agent-guide`) with real Claude Code (`glm-5.3-flash`) editing Windows NTFS files and reaching Windows localhost:5173 while direct internet egress is blocked and zero real API keys exist inside the container.
+2. **Cross-OS Shell & Virtualenv Friction (Linux Sandbox -> Windows `fusebox-agent.exe`) — DONE**:
+   - Auto-translates `source .venv/bin/activate && <cmd>` / `. .venv/bin/activate && <cmd>` into `VIRTUAL_ENV=/workspace/.venv` + host `.venv\Scripts` / `.venv/bin` `PATH` prepend and direct `argv` executable resolution (`internal/bashproxy/venv.go`, `internal/agent/exec_handlers.go`).
+   - Stages secret-free, read-only `/opt/fusebox/run/session-info.json` (`internal/sandbox/agent_guide.go`).
+3. **Background Process Observability — DONE**:
+   - 64 KiB per-stream scrubbed ring buffer per `managedProc` (`internal/agent/ringbuf.go`), `exec.logs` RPC + `ctrl.sock` `exec_logs`, and `fusebox-logs [<vpid|exec_id>] [--tail N] [--stdout|--stderr]` shim (`internal/bashproxy/logs.go`).
+4. **Large File (`EFBIG`) Ergonomics — DONE**:
+   - Configurable per-extension `large_file_guard_ext_bytes` (`policy.yaml`, `Capabilities`, `protocol.LargeFileLimitForPath`; default `10 MiB` for `.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.pdf`, `1 MiB` base).
+5. **`NamespaceDriver` Resource Quotas & Rootless Preflight — DONE**:
+   - Applies delegated cgroupv2 limits (`memory.max`, `cpu.max`, `pids.max`) when writable and adds explicit rootless WSL2 remount preflight (`internal/sandbox/cgroup_linux.go`).
+
+### 5.3 Dynamic AI Agent System Prompt & Workaround Guide (`/opt/fusebox/AGENT_GUIDE.md`) — DONE
+- Dynamically generated from `SessionInfo` and bind-mounted `:ro` at `/opt/fusebox/AGENT_GUIDE.md`, with opt-in `--inject-agent-guide` (appends compact pointer to session-private `/home/sandbox/.claude/CLAUDE.md`) and `--print-agent-prompt`.
+
+### 5.4 Suggested Skills for Next Session
+- `grilling` (align reverse-connect & OCI Unix-socket forwarding design decisions before coding)
+- `codebase-design` (symmetric reverse transport & OCI forwarder module seams)
+- `writing-for-agents` (keep `AGENT_GUIDE.md` concise and high-signal)
+- `prototype` (validate Unix-socket forwarding in `--network none` or Windows <-> WSL2 reverse-connect)
+- `code-review` (review feature branch before opening the next PR)
