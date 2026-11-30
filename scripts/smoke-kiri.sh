@@ -37,6 +37,8 @@ provider = {key: env[key] for key in keys if env.get(key)}
 if not (provider.get("ANTHROPIC_API_KEY") or provider.get("ANTHROPIC_AUTH_TOKEN")):
     sys.exit("The smoke task needs an API key or auth token in settings.env")
 provider["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+provider["API_TIMEOUT_MS"] = "30000"
+provider["CLAUDE_CODE_MAX_RETRIES"] = "0"
 with os.fdopen(os.open(sys.argv[2], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as dest:
     json.dump({"env": provider}, dest)
 PY
@@ -46,7 +48,7 @@ PY
     args+=(--ai-proxy-allow-private)
   fi
   task="Read /workspace/$session/input.txt. Write /workspace/$session/result.txt containing the input line followed by the exact suffix ' (written by Kiri)' and a single newline."
-  "$bin/fusebox-sandbox" "${args[@]}" -- /opt/claude -p --tools Read,Write \
+  "$bin/fusebox-sandbox" "${args[@]}" -- /opt/claude -p --max-turns 4 --tools Read,Write \
     --allowedTools Read,Write --strict-mcp-config --no-session-persistence "$task" </dev/null
 else
   "$bin/fusebox-sandbox" "${args[@]}" -- /bin/sh -ec '
