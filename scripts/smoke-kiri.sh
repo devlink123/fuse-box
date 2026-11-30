@@ -34,8 +34,8 @@ with open(sys.argv[1], encoding="utf-8-sig") as src:
     env = json.load(src)["env"]
 keys = ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL")
 provider = {key: env[key] for key in keys if env.get(key)}
-if not provider.get("ANTHROPIC_BASE_URL") or not (provider.get("ANTHROPIC_API_KEY") or provider.get("ANTHROPIC_AUTH_TOKEN")):
-    sys.exit("The smoke task needs an API endpoint and API key or auth token in settings.env")
+if not (provider.get("ANTHROPIC_API_KEY") or provider.get("ANTHROPIC_AUTH_TOKEN")):
+    sys.exit("The smoke task needs an API key or auth token in settings.env")
 provider["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
 with os.fdopen(os.open(sys.argv[2], os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as dest:
     json.dump({"env": provider}, dest)
