@@ -27,6 +27,7 @@ mkdir -p dist
 
 # Linux binaries (Cloud Host + Guest tools)
 CGO_ENABLED=0 go build -o dist/fusebox-agent       ./cmd/fusebox-agent
+CGO_ENABLED=0 go build -o dist/fusebox-relay       ./cmd/fusebox-relay
 CGO_ENABLED=0 go build -o dist/fusebox-sandbox     ./cmd/fusebox-sandbox
 CGO_ENABLED=0 go build -o dist/fusebox-fused       ./cmd/fusebox-fused
 CGO_ENABLED=0 go build -o dist/proxy-bash          ./cmd/proxy-bash
@@ -266,6 +267,7 @@ fusebox-sandbox --driver kiri --oci-network none \
 |---|---|---|
 | `--agent-listen` | `0.0.0.0:8765` | Public address serving **only** `/v1/relay/agent`. |
 | `--attach-listen` | `127.0.0.1:8766` | Local-only address serving `/v1/relay/attach` and `/v1/relay/list` (`127.0.0.1:<port>`, `[::1]:<port>`, or `unix:///path/to.sock`; non-loopback TCP is refused by default). When using `unix://`, attach with `--server "ws+unix:///path/to.sock:/v1/relay/attach?target=<device>/<workspace>"`. |
+| `--allow-non-loopback-attach` | `false` | Opt-in allowing `--attach-listen` on a non-loopback TCP address (unsafe unless isolated by firewall/VPN). |
 | `--tls` | `true` | Serve `--agent-listen` over TLS (reuses/creates `~/.config/fusebox/listen-{cert,key}.pem` unless `--tls-cert`/`--tls-key` are set). |
 | `--token` | `$FUSEBOX_TOKEN` | Shared Bearer token (auto-generated if omitted and no `--device-tokens-file`/`--attach-token` is set). |
 | `--attach-token` | `--token` (`$FUSEBOX_ATTACH_TOKEN`) | Optional distinct Bearer token for local attach and `fusebox-relay list`. |
@@ -289,7 +291,7 @@ Subcommand `fusebox-relay list [--attach-addr http://127.0.0.1:8766 | unix:///pa
 | Flag | Default | Description |
 |---|---|---|
 | `--driver` | `auto` | Sandbox backend: `auto` (probes `docker -> kiri -> podman -> namespace`), `kiri`, `docker`, `podman`, `oci`, `namespace`, or `firecracker`. **Production / daily use targets `kiri`, `docker`, `podman`, or `firecracker`**; `namespace` is primarily intended for automated testing, CI, and containerless fallback (fixed `CLONE_NEWNET` without external internet egress). See [`docs/comparison.md`](comparison.md) for driver trade-offs and a command-by-command comparison with `cc-desk-tunnel`. |
-| `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent WebSocket URL (`ws://` or `wss://`). Mutually exclusive with `--listen`. |
+| `--server` | `ws://127.0.0.1:8765/v1/tunnel` | Host Agent or Relay attach WebSocket URL (`ws://`, `wss://`, or `ws+unix:///path/to.sock:/v1/relay/attach?target=...`). Mutually exclusive with `--listen`. |
 | `--listen` | `""` | Reverse-connect mode: listen on `ADDR` (e.g. `0.0.0.0:8765`) for an outbound `fusebox-agent connect` on `/v1/reverse`. Generates a one-time session token if `--token` is omitted and prints a copy-pasteable `fusebox-agent connect` command. |
 | `--listen-tls` | `true` | Serve `--listen` over TLS (`wss://`). Automatically creates and reuses a persistent self-signed ECDSA cert in `~/.config/fusebox/listen-{cert,key}.pem` unless `--tls-cert`/`--tls-key` are supplied. |
 | `--tls-cert`, `--tls-key` | `""` | Optional PEM certificate and private key for `--listen`. |

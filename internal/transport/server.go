@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -145,13 +144,7 @@ func (s *Server) checkAuth(r *http.Request) bool {
 }
 
 func checkBearerAuth(r *http.Request, expected string) bool {
-	token := strings.TrimSpace(r.Header.Get("X-Fusebox-Token"))
-	if token == "" {
-		auth := strings.TrimSpace(r.Header.Get("Authorization"))
-		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-			token = strings.TrimSpace(auth[7:])
-		}
-	}
+	token := extractBearerToken(r)
 	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 

@@ -138,3 +138,28 @@ func TestRunListTableAndJSON(t *testing.T) {
 		t.Fatalf("unexpected json list: %+v", parsed)
 	}
 }
+
+func TestRunListOverUnixSocket(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "relay-list.sock")
+	r, err := transport.NewRelay(transport.RelayConfig{
+		AgentListenAddr:  "127.0.0.1:0",
+		AttachListenAddr: "unix://" + sockPath,
+		AuthToken:        "unix-tok",
+		PingInterval:     -1,
+	})
+	if err != nil {
+		t.Fatalf("NewRelay: %v", err)
+	}
+	if _, _, err := r.Start(); err != nil {
+		t.Skipf("unix socket unavailable: %v", err)
+	}
+	defer r.Close()
+
+	var out bytes.Buffer
+	if err := runList([]string{"--attach-addr", "unix://" + sockPath, "--token", "unix-tok"}, &out); err != nil {
+		t.Fatalf("runList unix: %v", err)
+	}
+	if !strings.Contains(out.String(), "no agents connected") {
+		t.Fatalf("unexpected unix list output: %q", out.String())
+	}
+}

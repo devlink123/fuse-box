@@ -56,7 +56,7 @@ This document captures the exact state of the repository, merged pull requests, 
 Run this single verification sequence at the start of any new session to confirm the workspace is healthy:
 
 ```bash
-# 1. Verify Linux static builds (all 6 commands) and Windows zero-CGO cross-build
+# 1. Verify Linux static builds (all 7 commands) and Windows zero-CGO cross-build
 CGO_ENABLED=0 go build ./cmd/... && \
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/fusebox-agent.exe ./cmd/fusebox-agent && \
 rm -f /tmp/fusebox-agent.exe

@@ -93,6 +93,9 @@ func parseServeArgs(args []string) (serveOptions, error) {
 	if err := fs.Parse(args); err != nil {
 		return opts, err
 	}
+	if fs.NArg() > 0 {
+		return opts, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
 	if (opts.TLSCertFile != "") != (opts.TLSKeyFile != "") {
 		return opts, errors.New("--tls-cert and --tls-key must be set together")
 	}
@@ -220,7 +223,11 @@ func relayBanner(opts serveOptions, boundAgent, boundAttach, fingerprint string,
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "  agent endpoint  : %s\n", agentURL)
-	fmt.Fprintf(&b, "  attach endpoint : %s (local-only)\n", attachURL)
+	attachScope := " (local-only)"
+	if opts.AllowNonLoopbackAttach && !strings.HasPrefix(opts.AttachListen, "unix://") {
+		attachScope = " (WARNING: non-loopback attach enabled)"
+	}
+	fmt.Fprintf(&b, "  attach endpoint : %s%s\n", attachURL, attachScope)
 	if fingerprint != "" {
 		fmt.Fprintf(&b, "  TLS fingerprint : %s\n", fingerprint)
 	} else {
@@ -295,15 +302,19 @@ func loadDeviceTokensFile(path string) (map[string]string, error) {
 	if len(out) == 0 {
 		return nil, fmt.Errorf("device tokens file %s contains no entries", path)
 	}
+	normalized := make(map[string]string, len(out))
 	for k, v := range out {
-		if strings.TrimSpace(v) == "" {
+		tk := strings.TrimSpace(k)
+		tv := strings.TrimSpace(v)
+		if tv == "" {
 			return nil, fmt.Errorf("device tokens file %s: empty token for %q", path, k)
 		}
-		if err := validateDeviceTokenKey(k); err != nil {
+		if err := validateDeviceTokenKey(tk); err != nil {
 			return nil, fmt.Errorf("device tokens file %s: %w", path, err)
 		}
+		normalized[tk] = tv
 	}
-	return out, nil
+	return normalized, nil
 }
 
 func validateDeviceTokenKey(k string) error {
@@ -332,6 +343,9 @@ func runList(args []string, out io.Writer) error {
 	asJSON := fs.Bool("json", false, "Output raw JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
 	}
 
 	targets, err := fetchRelayTargets(context.Background(), *attachAddr, *token)
@@ -373,12 +387,14 @@ func fetchRelayTargets(ctx context.Context, attachAddr, token string) ([]transpo
 	var endpoint string
 	if strings.HasPrefix(addr, "unix://") {
 		sockPath := strings.TrimPrefix(addr, "unix://")
-		httpClient.Transport = &http.Transport{
+		tr := &http.Transport{
 			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
 				return d.DialContext(dctx, "unix", sockPath)
 			},
 		}
+		defer tr.CloseIdleConnections()
+		httpClient.Transport = tr
 		endpoint = "http://unix" + protocol.RelayListPath
 	} else {
 		if !strings.HasPrefix(addr, "http://") && !strings.HasPrefix(addr, "https://") {
@@ -396,7 +412,7 @@ func fetchRelayTargets(ctx context.Context, attachAddr, token string) ([]transpo
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query relay %s: %w", transport.RedactURL(endpoint), err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

@@ -98,13 +98,15 @@ func TestRelayPerDeviceAuthAndPortIsolation(t *testing.T) {
 	defer r.Close()
 
 	// Port isolation: attach & list must NOT be served on the public agent port.
-	resp, err := http.Get("http://" + agentAddr + protocol.RelayListPath)
-	if err != nil {
-		t.Fatalf("GET agent port list: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404 on agent port for %s, got %d", protocol.RelayListPath, resp.StatusCode)
+	for _, p := range []string{protocol.RelayListPath, protocol.RelayAttachPath + "?target=macbook/repo-a"} {
+		resp, err := http.Get("http://" + agentAddr + p)
+		if err != nil {
+			t.Fatalf("GET agent port %s: %v", p, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 on agent port for %s, got %d", p, resp.StatusCode)
+		}
 	}
 
 	// Wrong token rejected.
@@ -131,7 +133,7 @@ func TestRelayPerDeviceAuthAndPortIsolation(t *testing.T) {
 	p2.Start()
 	defer p2.Close()
 
-	// /v1/relay/list requires AttachToken (device token rejected).
+	// /v1/relay/list and /v1/relay/attach require AttachToken (device token rejected).
 	reqBad, _ := http.NewRequest(http.MethodGet, "http://"+attachAddr+protocol.RelayListPath, nil)
 	reqBad.Header.Set("Authorization", "Bearer mac-tok")
 	respBad, err := http.DefaultClient.Do(reqBad)
@@ -141,6 +143,13 @@ func TestRelayPerDeviceAuthAndPortIsolation(t *testing.T) {
 	_ = respBad.Body.Close()
 	if respBad.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for device token on list endpoint, got %d", respBad.StatusCode)
+	}
+	cliBadAttach := NewClient(ClientConfig{
+		URL:       "ws://" + attachAddr + protocol.RelayAttachPath + "?target=macbook/repo-a",
+		AuthToken: "mac-tok",
+	})
+	if err := cliBadAttach.Connect(context.Background()); !strings.Contains(fmtErr(err), "EACCES") {
+		t.Fatalf("expected EACCES for device token on attach endpoint, got %v", err)
 	}
 
 	reqOK, _ := http.NewRequest(http.MethodGet, "http://"+attachAddr+protocol.RelayListPath, nil)
@@ -384,6 +393,15 @@ func TestRelaySessionHijackRejected(t *testing.T) {
 	if !strings.Contains(fmtErr(err), "EACCES") {
 		t.Fatalf("expected EACCES on params.session_id mismatch hijack, got %v", err)
 	}
+
+	// Attempt 3: cliA binds the implicit "default" session via empty session_id; cliB cannot hijack it with "".
+	if err := cliA.Call(context.Background(), "", "", protocol.MethodSessionOpen, protocol.SessionOpenRequest{}, &okResp); err != nil {
+		t.Fatalf("cliA default session.open: %v", err)
+	}
+	err = cliB.Call(context.Background(), "", "", protocol.MethodSessionClose, protocol.SessionCloseRequest{}, &okResp)
+	if !strings.Contains(fmtErr(err), "EACCES") {
+		t.Fatalf("expected EACCES on empty session_id default-session hijack, got %v", err)
+	}
 }
 
 func fmtErr(err error) string {
@@ -498,12 +516,18 @@ func TestRelayTakeoverClosesOldAgentAndResetsSandboxes(t *testing.T) {
 	ag1 := dialTaggedAgent("v1")
 	defer ag1.Close()
 
+	// Use RetryBackoffs[0] == 0 and run session.open inside OnConnect to catch any takeover race
+	// where stale t.sessions entries would otherwise cause EACCES on immediate reconnect.
 	var reconnects atomic.Int32
 	cli := NewClient(ClientConfig{
 		URL:           "ws://" + attachAddr + protocol.RelayAttachPath + "?target=pc/repo",
 		AuthToken:     "tok",
-		RetryBackoffs: []time.Duration{20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond},
+		RetryBackoffs: []time.Duration{0, 20 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond},
 		OnConnect: func(ctx context.Context, peer *Peer, isReconnect bool) error {
+			var openResp map[string]string
+			if err := peer.Call(ctx, "s1", "", protocol.MethodSessionOpen, protocol.SessionOpenRequest{SessionID: "s1"}, &openResp); err != nil {
+				return err
+			}
 			if isReconnect {
 				reconnects.Add(1)
 			}
@@ -594,5 +618,34 @@ func TestRelayUnixAttachSocket(t *testing.T) {
 	var res map[string]string
 	if err := cli.Call(context.Background(), "s-u", "", "ping", nil, &res); err != nil || res["via"] != "unix" {
 		t.Fatalf("ws+unix RPC failed: res=%v err=%v", res, err)
+	}
+
+	// Starting a second relay on the same live Unix socket path must fail instead of clobbering it.
+	r2, err := NewRelay(RelayConfig{
+		AgentListenAddr:  "127.0.0.1:0",
+		AttachListenAddr: "unix://" + sockPath,
+		AuthToken:        "tok",
+		PingInterval:     -1,
+	})
+	if err != nil {
+		t.Fatalf("NewRelay r2: %v", err)
+	}
+	if _, _, err := r2.Start(); err == nil {
+		_ = r2.Close()
+		t.Fatalf("expected second relay on live unix socket to fail")
+	}
+}
+
+func TestSplitWSUnixURLWindowsDrivePath(t *testing.T) {
+	sock, req, err := splitWSUnixURL("ws+unix://C:/tmp/relay.sock:/v1/relay/attach?target=win-pc/repo-a")
+	if err != nil {
+		t.Fatalf("splitWSUnixURL windows path: %v", err)
+	}
+	if sock != "C:/tmp/relay.sock" || req != "/v1/relay/attach?target=win-pc/repo-a" {
+		t.Fatalf("unexpected split: sock=%q req=%q", sock, req)
+	}
+	sock2, req2, err := splitWSUnixURL("ws+unix:///run/fusebox-relay.sock:/v1/relay/attach?target=a/b")
+	if err != nil || sock2 != "/run/fusebox-relay.sock" || req2 != "/v1/relay/attach?target=a/b" {
+		t.Fatalf("unexpected posix split: sock=%q req=%q err=%v", sock2, req2, err)
 	}
 }

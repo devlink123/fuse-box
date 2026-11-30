@@ -25,6 +25,9 @@ const (
 	defaultRelayPingInterval = 25 * time.Second
 	defaultMaxRelayAgents    = 256
 	defaultMaxRelaySandboxes = 256
+	maxInFlightPerSandbox    = 256
+	maxSessionsPerSandbox    = 64
+	sandboxSendQueueSize     = 512
 	relayWriteTimeout        = 15 * time.Second
 )
 
@@ -71,7 +74,6 @@ type Relay struct {
 	attachHTTPSrv *http.Server
 	agentLn       net.Listener
 	attachLn      net.Listener
-	attachUnix    string
 
 	nextConnID uint64
 
@@ -83,8 +85,9 @@ type Relay struct {
 }
 
 type wsWriter struct {
-	conn *websocket.Conn
-	mu   sync.Mutex
+	conn      *websocket.Conn
+	mu        sync.Mutex
+	closeOnce sync.Once
 }
 
 func (w *wsWriter) writeText(data []byte) error {
@@ -95,26 +98,92 @@ func (w *wsWriter) writeText(data []byte) error {
 }
 
 func (w *wsWriter) writePing() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	return w.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
 }
 
+// close terminates the WebSocket connection without waiting on an in-flight blocked writeText
+// (gorilla/websocket permits concurrent WriteControl and Close with WriteMessage).
 func (w *wsWriter) close() error {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	_ = w.conn.WriteControl(
-		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
-		time.Now().Add(500*time.Millisecond),
-	)
-	return w.conn.Close()
+	var err error
+	w.closeOnce.Do(func() {
+		_ = w.conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""),
+			time.Now().Add(500*time.Millisecond),
+		)
+		err = w.conn.Close()
+	})
+	return err
+}
+
+type inFlightEntry struct {
+	sb       *relaySandbox
+	closeSID string // non-empty when the request is session.close for closeSID
 }
 
 type relaySandbox struct {
-	prefix string // e.g. "c1:"
-	writer *wsWriter
-	target *relayTarget
+	prefix   string // e.g. "c1:"
+	agentGen uint64
+	writer   *wsWriter
+	target   *relayTarget
+
+	sendCh    chan []byte
+	doneCh    chan struct{}
+	closeOnce sync.Once
+
+	// Protected by target.mu.
+	inFlightCount int
+	sessionCount  int
+}
+
+func newRelaySandbox(prefix string, agentGen uint64, conn *websocket.Conn, target *relayTarget) *relaySandbox {
+	sb := &relaySandbox{
+		prefix:   prefix,
+		agentGen: agentGen,
+		writer:   &wsWriter{conn: conn},
+		target:   target,
+		sendCh:   make(chan []byte, sandboxSendQueueSize),
+		doneCh:   make(chan struct{}),
+	}
+	go sb.writeLoop()
+	return sb
+}
+
+func (sb *relaySandbox) writeLoop() {
+	for {
+		select {
+		case <-sb.doneCh:
+			return
+		case data := <-sb.sendCh:
+			if err := sb.writer.writeText(data); err != nil {
+				sb.close()
+				return
+			}
+		}
+	}
+}
+
+// enqueue delivers a frame asynchronously so a stalled sandbox never blocks agentReadLoop.
+// If the sandbox's bounded outbound queue fills up, only that slow sandbox is evicted.
+func (sb *relaySandbox) enqueue(data []byte) {
+	select {
+	case <-sb.doneCh:
+		return
+	default:
+	}
+	select {
+	case sb.sendCh <- data:
+	case <-sb.doneCh:
+	default:
+		sb.close()
+	}
+}
+
+func (sb *relaySandbox) close() {
+	sb.closeOnce.Do(func() {
+		close(sb.doneCh)
+		_ = sb.writer.close()
+	})
 }
 
 type relayTarget struct {
@@ -126,10 +195,9 @@ type relayTarget struct {
 	agentGen       uint64
 	remoteAddr     string
 	connectedSince time.Time
-	reconnecting   bool
 	graceTimer     *time.Timer
 	sandboxes      map[*relaySandbox]struct{}
-	inFlight       map[string]*relaySandbox // rewrittenID ("c1:r-1") -> sandbox
+	inFlight       map[string]inFlightEntry // rewrittenID ("c1:r-1") -> owner
 	sessions       map[string]*relaySandbox // session_id -> sandbox
 }
 
@@ -182,13 +250,27 @@ func FormatRelayTarget(deviceID, workspaceID string) (string, error) {
 
 // NewRelay constructs a Relay after validating auth and listener isolation constraints.
 func NewRelay(cfg RelayConfig) (*Relay, error) {
-	if strings.TrimSpace(cfg.AuthToken) == "" && len(cfg.DeviceTokens) == 0 {
+	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
+	cfg.AttachToken = strings.TrimSpace(cfg.AttachToken)
+	if len(cfg.DeviceTokens) > 0 {
+		cloned := make(map[string]string, len(cfg.DeviceTokens))
+		for k, v := range cfg.DeviceTokens {
+			tk := strings.TrimSpace(k)
+			tv := strings.TrimSpace(v)
+			if tk != "" && tv != "" {
+				cloned[tk] = tv
+			}
+		}
+		cfg.DeviceTokens = cloned
+	}
+
+	if cfg.AuthToken == "" && len(cfg.DeviceTokens) == 0 {
 		return nil, errors.New("relay requires --token or --device-tokens-file")
 	}
-	if strings.TrimSpace(cfg.AttachToken) == "" {
+	if cfg.AttachToken == "" {
 		cfg.AttachToken = cfg.AuthToken
 	}
-	if strings.TrimSpace(cfg.AttachToken) == "" {
+	if cfg.AttachToken == "" {
 		return nil, errors.New("relay requires an attach token (--token or --attach-token)")
 	}
 	if cfg.GracePeriod <= 0 {
@@ -212,7 +294,12 @@ func NewRelay(cfg RelayConfig) (*Relay, error) {
 	if strings.TrimSpace(cfg.AttachListenAddr) == "" {
 		cfg.AttachListenAddr = "127.0.0.1:8766"
 	}
-	if !strings.HasPrefix(cfg.AttachListenAddr, "unix://") && !cfg.AllowNonLoopbackAttach {
+	if strings.HasPrefix(cfg.AttachListenAddr, "unix://") {
+		sockPath := strings.TrimPrefix(cfg.AttachListenAddr, "unix://")
+		if strings.TrimSpace(sockPath) == "" {
+			return nil, errors.New("invalid attach listen addr \"unix://\": empty socket path")
+		}
+	} else if !cfg.AllowNonLoopbackAttach {
 		host, _, err := net.SplitHostPort(cfg.AttachListenAddr)
 		if err != nil {
 			return nil, fmt.Errorf("invalid attach listen addr %q: %w", cfg.AttachListenAddr, err)
@@ -274,17 +361,21 @@ func (r *Relay) Start() (agentAddr, attachAddr string, err error) {
 				_ = aLn.Close()
 				return "", "", fmt.Errorf("listen attach %s: path exists and is not a socket", sockPath)
 			}
+			// Refuse to clobber a live listener on the same Unix socket path.
+			if probe, pErr := net.DialTimeout("unix", sockPath, 200*time.Millisecond); pErr == nil {
+				_ = probe.Close()
+				_ = aLn.Close()
+				return "", "", fmt.Errorf("listen attach %s: socket already in use by another process", sockPath)
+			}
 			_ = os.Remove(sockPath)
 		}
 		lLn, err = net.Listen("unix", sockPath)
 		if err == nil {
 			if chErr := os.Chmod(sockPath, 0o600); chErr != nil {
 				_ = lLn.Close()
-				_ = os.Remove(sockPath)
 				_ = aLn.Close()
 				return "", "", fmt.Errorf("chmod attach socket %s: %w", sockPath, chErr)
 			}
-			r.attachUnix = sockPath
 		}
 	} else {
 		lLn, err = net.Listen("tcp", r.cfg.AttachListenAddr)
@@ -327,14 +418,14 @@ func (r *Relay) Close() error {
 				sbs = append(sbs, sb)
 			}
 			t.sandboxes = make(map[*relaySandbox]struct{})
-			t.inFlight = make(map[string]*relaySandbox)
+			t.inFlight = make(map[string]inFlightEntry)
 			t.sessions = make(map[string]*relaySandbox)
 			t.mu.Unlock()
 			if ag != nil {
 				_ = ag.close()
 			}
 			for _, sb := range sbs {
-				_ = sb.writer.close()
+				sb.close()
 			}
 		}
 		if r.agentHTTPSrv != nil {
@@ -346,9 +437,6 @@ func (r *Relay) Close() error {
 			if err := r.attachHTTPSrv.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
-		}
-		if r.attachUnix != "" {
-			_ = os.Remove(r.attachUnix)
 		}
 	})
 	return firstErr
@@ -421,6 +509,11 @@ func (r *Relay) checkAgentAuth(req *http.Request, deviceID, target string) bool 
 }
 
 func (r *Relay) handleList(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	if !checkBearerAuth(req, r.cfg.AttachToken) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -487,7 +580,7 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 			deviceID:    deviceID,
 			workspaceID: workspaceID,
 			sandboxes:   make(map[*relaySandbox]struct{}),
-			inFlight:    make(map[string]*relaySandbox),
+			inFlight:    make(map[string]inFlightEntry),
 			sessions:    make(map[string]*relaySandbox),
 		}
 		r.targets[targetKey] = t
@@ -503,14 +596,17 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 	myGen := t.agentGen
 	t.remoteAddr = req.RemoteAddr
 	t.connectedSince = time.Now()
-	t.reconnecting = false
-	// On takeover (a newer agent connection replacing an existing one), force attached sandboxes to
-	// reconnect so each Controller performs mandatory cache invalidation and session.open.
-	var takeoverSandboxes []*relaySandbox
-	if oldAgent != nil {
+	// On takeover (or any lingering sandboxes from a prior generation), clear maps immediately
+	// and close attached sandboxes so immediate reconnects never collide with old session bindings
+	// and each Controller runs mandatory cache invalidation + session.open.
+	var evictedSandboxes []*relaySandbox
+	if oldAgent != nil || len(t.sandboxes) > 0 {
 		for sb := range t.sandboxes {
-			takeoverSandboxes = append(takeoverSandboxes, sb)
+			evictedSandboxes = append(evictedSandboxes, sb)
 		}
+		t.sandboxes = make(map[*relaySandbox]struct{})
+		t.inFlight = make(map[string]inFlightEntry)
+		t.sessions = make(map[string]*relaySandbox)
 	}
 	t.mu.Unlock()
 	r.mu.Unlock()
@@ -518,8 +614,8 @@ func (r *Relay) handleAgent(w http.ResponseWriter, req *http.Request) {
 	if oldAgent != nil {
 		_ = oldAgent.close()
 	}
-	for _, sb := range takeoverSandboxes {
-		_ = sb.writer.close()
+	for _, sb := range evictedSandboxes {
+		sb.close()
 	}
 
 	r.logf("agent online: %s (from %s)", targetKey, req.RemoteAddr)
@@ -577,20 +673,31 @@ func (r *Relay) agentReadLoop(t *relayTarget, ag *wsWriter, myGen uint64) {
 		// 1. Response frame: route by rewritten ID ("c<N>:<origID>") and strip prefix.
 		if env.Method == "" && env.ID != "" {
 			t.mu.Lock()
-			sb, ok := t.inFlight[env.ID]
+			entry, ok := t.inFlight[env.ID]
 			if ok {
 				delete(t.inFlight, env.ID)
+				if entry.sb.inFlightCount > 0 {
+					entry.sb.inFlightCount--
+				}
+				if entry.closeSID != "" {
+					if owner, exists := t.sessions[entry.closeSID]; exists && owner == entry.sb {
+						delete(t.sessions, entry.closeSID)
+						if entry.sb.sessionCount > 0 {
+							entry.sb.sessionCount--
+						}
+					}
+				}
 			}
 			t.mu.Unlock()
 			if !ok {
 				continue
 			}
-			env.ID = strings.TrimPrefix(env.ID, sb.prefix)
+			env.ID = strings.TrimPrefix(env.ID, entry.sb.prefix)
 			rewritten, err := json.Marshal(&env)
 			if err != nil {
 				continue
 			}
-			_ = sb.writer.writeText(rewritten)
+			entry.sb.enqueue(rewritten)
 			continue
 		}
 
@@ -600,7 +707,7 @@ func (r *Relay) agentReadLoop(t *relayTarget, ag *wsWriter, myGen uint64) {
 			sb, ok := t.sessions[env.SessionID]
 			t.mu.Unlock()
 			if ok {
-				_ = sb.writer.writeText(data)
+				sb.enqueue(data)
 			}
 		}
 	}
@@ -620,14 +727,14 @@ func (r *Relay) onAgentDisconnect(t *relayTarget, gen uint64) {
 		return
 	}
 	t.agent = nil
-	t.reconnecting = true
-	// Close attached sandboxes so each Controller enters StateReconnecting and automatically
-	// invalidates its FUSE cache + re-runs session.open when the agent returns.
+	// Clear target maps and close attached sandboxes so each Controller enters StateReconnecting
+	// and automatically invalidates its FUSE cache + re-runs session.open when the agent returns.
 	sbs := make([]*relaySandbox, 0, len(t.sandboxes))
 	for sb := range t.sandboxes {
 		sbs = append(sbs, sb)
 	}
-	t.inFlight = make(map[string]*relaySandbox)
+	t.sandboxes = make(map[*relaySandbox]struct{})
+	t.inFlight = make(map[string]inFlightEntry)
 	t.sessions = make(map[string]*relaySandbox)
 
 	if t.graceTimer != nil {
@@ -642,7 +749,7 @@ func (r *Relay) onAgentDisconnect(t *relayTarget, gen uint64) {
 		}
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		if t.agent == nil && t.agentGen == gen {
+		if r.targets[t.key] == t && t.agent == nil && t.agentGen == gen {
 			delete(r.targets, t.key)
 			r.logf("agent grace expired: removed %s", t.key)
 		}
@@ -651,7 +758,7 @@ func (r *Relay) onAgentDisconnect(t *relayTarget, gen uint64) {
 	r.mu.Unlock()
 
 	for _, sb := range sbs {
-		_ = sb.writer.close()
+		sb.close()
 	}
 	r.logf("agent disconnected: %s (holding slot for %s)", t.key, grace)
 }
@@ -704,35 +811,47 @@ func (r *Relay) handleAttach(w http.ResponseWriter, req *http.Request) {
 	}
 	conn.SetReadLimit(r.cfg.MaxMessageBytes)
 
-	sb := &relaySandbox{
-		prefix: "c" + strconv.FormatUint(atomic.AddUint64(&r.nextConnID, 1), 10) + ":",
-		writer: &wsWriter{conn: conn},
-		target: t,
-	}
-
+	prefix := "c" + strconv.FormatUint(atomic.AddUint64(&r.nextConnID, 1), 10) + ":"
 	t.mu.Lock()
 	if t.agent == nil {
 		t.mu.Unlock()
-		_ = sb.writer.close()
+		_ = (&wsWriter{conn: conn}).close()
 		r.mu.Lock()
 		r.sandboxCount--
 		r.mu.Unlock()
 		return
 	}
+	sb := newRelaySandbox(prefix, t.agentGen, conn, t)
 	t.sandboxes[sb] = struct{}{}
 	t.mu.Unlock()
 
 	go r.sandboxReadLoop(sb)
 }
 
+func sendSandboxError(sb *relaySandbox, id, errno, msg string) {
+	if id == "" {
+		return
+	}
+	errResp, err := json.Marshal(&protocol.Envelope{
+		JSONRPC: protocol.JSONRPCVersion,
+		ID:      id,
+		Error:   protocol.NewErrnoError(errno, msg),
+	})
+	if err == nil {
+		sb.enqueue(errResp)
+	}
+}
+
 func (r *Relay) sandboxReadLoop(sb *relaySandbox) {
 	t := sb.target
 	defer func() {
-		_ = sb.writer.close()
+		sb.close()
 		t.mu.Lock()
-		delete(t.sandboxes, sb)
-		for id, owner := range t.inFlight {
-			if owner == sb {
+		if _, ok := t.sandboxes[sb]; ok {
+			delete(t.sandboxes, sb)
+		}
+		for id, entry := range t.inFlight {
+			if entry.sb == sb {
 				delete(t.inFlight, id)
 			}
 		}
@@ -763,13 +882,14 @@ func (r *Relay) sandboxReadLoop(sb *relaySandbox) {
 
 		t.mu.Lock()
 		ag := t.agent
-		if ag == nil {
+		if ag == nil || t.agentGen != sb.agentGen {
 			t.mu.Unlock()
 			return
 		}
 
 		// Validate session ownership on both the envelope and session.{open,close} params
-		// so one sandbox can never hijack or close another sandbox's session.
+		// so one sandbox can never hijack or close another sandbox's session (including the
+		// agent's implicit "default" session when session_id is omitted).
 		effectiveSID := env.SessionID
 		if (env.Method == protocol.MethodSessionOpen || env.Method == protocol.MethodSessionClose) && len(env.Params) > 0 {
 			var sp struct {
@@ -778,34 +898,32 @@ func (r *Relay) sandboxReadLoop(sb *relaySandbox) {
 			if json.Unmarshal(env.Params, &sp) == nil && sp.SessionID != "" {
 				if effectiveSID != "" && sp.SessionID != effectiveSID {
 					t.mu.Unlock()
-					if env.ID != "" {
-						errResp, _ := json.Marshal(&protocol.Envelope{
-							JSONRPC: protocol.JSONRPCVersion,
-							ID:      env.ID,
-							Error:   protocol.NewErrnoError(protocol.ErrnoACCES, "session_id mismatch between envelope and params"),
-						})
-						_ = sb.writer.writeText(errResp)
-					}
+					sendSandboxError(sb, env.ID, protocol.ErrnoACCES, "session_id mismatch between envelope and params")
 					continue
 				}
 				effectiveSID = sp.SessionID
 			}
 		}
+		if effectiveSID == "" && env.Method != protocol.MethodCancel {
+			effectiveSID = "default"
+		}
 
 		if effectiveSID != "" {
-			if existing, ok := t.sessions[effectiveSID]; ok && existing != sb {
-				t.mu.Unlock()
-				if env.ID != "" {
-					errResp, _ := json.Marshal(&protocol.Envelope{
-						JSONRPC: protocol.JSONRPCVersion,
-						ID:      env.ID,
-						Error:   protocol.NewErrnoError(protocol.ErrnoACCES, "session_id already bound to another active sandbox"),
-					})
-					_ = sb.writer.writeText(errResp)
+			if existing, ok := t.sessions[effectiveSID]; ok {
+				if existing != sb {
+					t.mu.Unlock()
+					sendSandboxError(sb, env.ID, protocol.ErrnoACCES, "session_id already bound to another active sandbox")
+					continue
 				}
-				continue
+			} else {
+				if sb.sessionCount >= maxSessionsPerSandbox {
+					t.mu.Unlock()
+					sendSandboxError(sb, env.ID, protocol.ErrnoAGAIN, "max sessions per sandbox connection reached")
+					continue
+				}
+				t.sessions[effectiveSID] = sb
+				sb.sessionCount++
 			}
-			t.sessions[effectiveSID] = sb
 		}
 
 		modified := false
@@ -822,19 +940,31 @@ func (r *Relay) sandboxReadLoop(sb *relaySandbox) {
 
 		var forwardPayload []byte
 		if env.ID != "" && env.Method != "" {
+			if sb.inFlightCount >= maxInFlightPerSandbox {
+				t.mu.Unlock()
+				sendSandboxError(sb, env.ID, protocol.ErrnoAGAIN, "max in-flight requests per sandbox reached")
+				continue
+			}
 			rewrittenID := sb.prefix + env.ID
-			t.inFlight[rewrittenID] = sb
+			entry := inFlightEntry{sb: sb}
+			if env.Method == protocol.MethodSessionClose {
+				entry.closeSID = effectiveSID
+			}
+			t.inFlight[rewrittenID] = entry
+			sb.inFlightCount++
 			env.ID = rewrittenID
 			forwardPayload, err = json.Marshal(&env)
 			if err != nil {
 				delete(t.inFlight, rewrittenID)
+				sb.inFlightCount--
 				t.mu.Unlock()
 				continue
 			}
 		} else if modified {
 			forwardPayload, err = json.Marshal(&env)
 			if err != nil {
-				forwardPayload = data
+				t.mu.Unlock()
+				continue
 			}
 		} else {
 			forwardPayload = data
