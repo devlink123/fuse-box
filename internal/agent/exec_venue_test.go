@@ -117,6 +117,31 @@ func TestTranslateHostEnvAndSessionHomeIsolation(t *testing.T) {
 	}
 }
 
+func TestIsConfinedUnderHostRootSymlinkAndMissingLeaf(t *testing.T) {
+	base := t.TempDir()
+	realRoot := filepath.Join(base, "real")
+	if err := os.MkdirAll(realRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(base, "link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("symlink not available: %v", err)
+	}
+
+	missingVenv := filepath.Join(linkRoot, ".venv")
+	if !isConfinedUnderHostRoot(missingVenv, linkRoot) {
+		t.Fatalf("expected missing leaf under symlinked HostRoot to be confined: cand=%q root=%q", missingVenv, linkRoot)
+	}
+	outside := filepath.Join(base, "outside-venv")
+	if isConfinedUnderHostRoot(outside, linkRoot) {
+		t.Fatalf("did not expect path outside HostRoot to be confined: cand=%q root=%q", outside, linkRoot)
+	}
+	escaped := filepath.Join(linkRoot, "..", "outside-venv")
+	if isConfinedUnderHostRoot(escaped, linkRoot) {
+		t.Fatalf("did not expect .. escape to be confined: cand=%q root=%q", escaped, linkRoot)
+	}
+}
+
 func TestTranslateGuestWorkspaceRefsBoundariesAndWindowsVenv(t *testing.T) {
 	hostRoot := t.TempDir()
 	mapper, err := pathmap.NewMapper(pathmap.DefaultHostConfig(hostRoot))
