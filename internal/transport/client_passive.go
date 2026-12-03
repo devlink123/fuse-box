@@ -26,16 +26,20 @@ func (c *Client) passiveGrace() time.Duration {
 }
 
 func (c *Client) newPeerFromConn(conn *websocket.Conn) *Peer {
+	// Defer the read loop until after `peer` is assigned so OnClose cannot race the
+	// local variable write (same pattern as Server.accept).
 	var peer *Peer
 	peer = NewPeer(conn, PeerOptions{
 		MaxInFlight:         c.cfg.MaxInFlight,
 		SimulatedRTT:        c.cfg.SimulatedRTT,
 		RequestHandler:      c.cfg.RequestHandler,
 		NotificationHandler: c.cfg.NotificationHandler,
+		DeferReadLoop:       true,
 		OnClose: func(closeErr error) {
 			c.onPeerClosed(peer, closeErr)
 		},
 	})
+	peer.Start()
 	return peer
 }
 

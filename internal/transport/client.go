@@ -164,16 +164,20 @@ func (c *Client) dialOnce(ctx context.Context) (*Peer, error) {
 		return nil, protocol.NewErrnoError(protocol.ErrnoNOTCONN, fmt.Sprintf("dial %s: %v", RedactURL(c.cfg.URL), err))
 	}
 
+	// Defer the read loop until after `peer` is assigned so OnClose cannot race the
+	// local variable write (same pattern as Server.accept / newPeerFromConn).
 	var peer *Peer
 	peer = NewPeer(conn, PeerOptions{
 		MaxInFlight:         c.cfg.MaxInFlight,
 		SimulatedRTT:        c.cfg.SimulatedRTT,
 		RequestHandler:      c.cfg.RequestHandler,
 		NotificationHandler: c.cfg.NotificationHandler,
+		DeferReadLoop:       true,
 		OnClose: func(closeErr error) {
 			c.onPeerClosed(peer, closeErr)
 		},
 	})
+	peer.Start()
 	return peer, nil
 }
 
