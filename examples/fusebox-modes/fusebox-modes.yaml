@@ -1,0 +1,121 @@
+# fuse-box network-mode example config (portable defaults)
+# Hostnames and paths only — never put API keys / tokens here.
+# Override this file: FUSEBOX_MODES_CONFIG=/path/to/file.yaml
+# Or copy it, edit, and point FUSEBOX_MODES_CONFIG at the copy.
+#
+# Path resolution (see lib.sh):
+# - Relative paths are resolved against the repository root (../.. from this dir).
+# - Any path can also be overridden by env (FUSEBOX_BIN_DIR, FUSEBOX_SANDBOX,
+#   FUSEBOX_AGENT, FUSEBOX_PROXY_BASH, FUSEBOX_SOCKET, FUSEBOX_WORKSPACE,
+#   FUSEBOX_STATE_DIR, FUSEBOX_LOG_DIR, FUSEBOX_TOKEN_FILE, FUSEBOX_CLAUDE_DIR,
+#   FUSEBOX_SERVER, FUSEBOX_AGENT_LISTEN).
+#
+# This-box layout example (do not hard-require; leave as comments):
+#   bins / binaries: /home/box/Desktop/BotData/fuse-box-bins
+#   workspace:       /home/box/Desktop/BotData/fusebox-loopback-workspace
+#   state_dir:       /home/box/Desktop/BotData/fusebox-sessions
+#   log_dir:         /home/box/Desktop/BotData/fusebox-loopback-logs
+#   token_file:      /home/box/Desktop/BotData/fusebox-loopback-logs/fusebox.token
+#   socket:          /run/kiri/docker.sock
+
+paths:
+  bins: ./dist
+  sandbox: ./dist/fusebox-sandbox
+  agent: ./dist/fusebox-agent
+  proxy_bash: ./dist/proxy-bash
+  socket: /run/kiri/docker.sock
+  image: debian:bookworm-slim
+  workspace: ./workspace
+  state_dir: ./fusebox-sessions
+  log_dir: ./fusebox-logs
+  # Create a 0600 file yourself, or export FUSEBOX_TOKEN before running.
+  token_file: ./fusebox.token
+  # Empty = omit --claude-dir unless FUSEBOX_CLAUDE_DIR is set.
+  claude_dir: ""
+  server: ws://127.0.0.1:8765/v1/tunnel
+  agent_listen: 127.0.0.1:8765
+
+# Empty string = do not pass --ai-proxy-upstream; --ai-proxy inherits from
+# --claude-dir/settings.json when present (e.g. Zhipu Coding Plan Anthropic
+# base https://open.bigmodel.cn/api/anthropic — hostname remains open.bigmodel.cn).
+ai_proxy_upstream: ""
+
+keep_state_dir: true
+inject_agent_guide: true
+# task = default push-down to fusebox-agent; setup = keep command in the container
+phase: task
+
+# --- AI provider API hostnames for --ai-proxy-allow-host ---
+# Verified against official docs. cdn.bigmodel.cn is a static/demo CDN, not an API host.
+providers:
+  - name: Anthropic / Claude
+    # https://docs.anthropic.com
+    hosts:
+      - api.anthropic.com
+    notes: "https://api.anthropic.com"
+
+  - name: OpenAI / GPT
+    # https://platform.openai.com — only the verified official API host
+    hosts:
+      - api.openai.com
+    notes: "https://api.openai.com/v1"
+
+  - name: Zhipu / GLM
+    # https://docs.bigmodel.cn/cn/api/introduction
+    # paas/v4, Coding Plan Anthropic /api/anthropic, Coding OpenAI /api/coding/paas/v4, /api/v1
+    hosts:
+      - open.bigmodel.cn
+    notes: "hostname is open.bigmodel.cn; path varies by product/protocol"
+
+  - name: DeepSeek
+    # https://api-docs.deepseek.com/
+    hosts:
+      - api.deepseek.com
+    notes: "https://api.deepseek.com (Anthropic-compatible path on same host)"
+
+  - name: Google Gemini
+    hosts:
+      - generativelanguage.googleapis.com
+    notes: "https://generativelanguage.googleapis.com"
+
+  - name: Groq
+    # https://console.groq.com/docs/openai
+    hosts:
+      - api.groq.com
+    notes: "https://api.groq.com/openai/v1"
+
+  - name: OpenRouter
+    hosts:
+      - openrouter.ai
+    notes: "https://openrouter.ai/api/v1"
+
+  - name: Mistral
+    hosts:
+      - api.mistral.ai
+    notes: "https://api.mistral.ai/v1"
+
+  - name: xAI
+    # https://docs.x.ai/developers/quickstart
+    hosts:
+      - api.x.ai
+    notes: "https://api.x.ai/v1"
+
+  - name: Moonshot / Kimi
+    hosts:
+      - api.moonshot.cn
+    notes: "https://api.moonshot.cn/v1"
+
+  - name: Alibaba DashScope / Qwen
+    hosts:
+      - dashscope.aliyuncs.com
+      - dashscope-intl.aliyuncs.com
+    notes: "https://dashscope.aliyuncs.com/compatible-mode/v1 (intl: dashscope-intl)"
+
+# --- Port forwards (--forward PORT or LOCAL:REMOTE) ---
+# Default empty so a first run does not punch ports.
+# Uncomment / move into forwards when needed:
+#   - "5173"        # Vite
+#   - "3000"        # Next/Node
+#   - "8080"        # common HTTP
+#   - "5173:5173"
+forwards: []

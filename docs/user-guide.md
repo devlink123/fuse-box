@@ -145,6 +145,8 @@ Runs the agent inside a root-readonly, capability-dropped, network-isolated cont
 
 For the same task with a live Claude Code provider, install Python 3 and set `FUSEBOX_CLAUDE_BIN` to a Linux Claude binary compatible with the image and `FUSEBOX_CLAUDE_SETTINGS` to the Windows settings file as seen by WSL. The script binds Claude read-only and uses `--ai-proxy` to keep the API credentials outside the container while leaving its network mode at `none`. When the settings omit `ANTHROPIC_BASE_URL`, the proxy uses `https://api.anthropic.com`. The Linux launcher must be able to reach the provider. For a trusted provider on a private address, opt in with `FUSEBOX_AI_PROXY_ALLOW_PRIVATE=1`. Use a disposable host workspace and a host policy with `strict_templates: true` and `allowed_templates: []` for this file-only task.
 
+Ready-made wrappers for `--oci-network none` + `--ai-proxy` (with a mainstream provider allowlist), forwards-only, proxy+forwards, and `--oci-network bridge` live under [`examples/fusebox-modes/`](../examples/fusebox-modes/). See that directory's `README.md` and `fusebox-modes.yaml`.
+
 ### 4.3 Firecracker MicroVM Backend (`--driver firecracker`)
 
 Provides hardware-virtualized KVM isolation on bare-metal or nested-virtualization Linux hosts.
